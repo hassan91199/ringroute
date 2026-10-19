@@ -47,8 +47,10 @@ its own.
 
 ## Status
 
-Early scaffold only. This proves the repo is real and buildable — it is not a working
-product yet. Two product decisions are still open and deliberately unmade here:
+Early scaffold plus a Postgres schema. The `calls`, `leads`, and `action_log` tables
+(with Alembic migrations) are in place; webhook handling, Retell/Vapi integration, CRM
+sync, and SMS logic are not implemented yet. Two product decisions are still open and
+deliberately unmade here:
 
 - Which voice AI platform to build on (Retell AI vs. Vapi).
 - Which CRM to integrate with.

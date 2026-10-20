@@ -25,5 +25,18 @@ services:
     ports:
       - "6379:6379"
 
+  dashboard:
+    build: ./dashboard
+    ports:
+      # Host port 3001 -> container 3000: port 3000 is often taken by other
+      # local dev servers on this machine, so this avoids clashing with them.
+      - "3001:3000"
+    environment:
+      # "api" is the api service's hostname on this compose network (not
+      # localhost) — see dashboard/.env.example.
+      RINGROUTE_API_BASE_URL: http://api:8000
+    depends_on:
+      - api
+
 volumes:
   ringroute_postgres_data:

@@ -146,7 +146,22 @@ Done so far:
   200, and an unexpected HubSpot-sync failure that could silently poison
   the shared DB session the independent SMS send also used).
 
+- A read-only Next.js dashboard (RR-10): `GET /api/calls` / `GET /api/calls/
+  {id}` (`app/dashboard_api.py`) list calls and expose each one's full
+  detail — transcript, summary, qualification score, escalation info, the
+  associated `Lead`/`Appointment`, and its `sms_messages` history — for the
+  `dashboard/` Next.js app (App Router, server-rendered, no client-side
+  fetch to the backend, so no CORS setup needed) to read, newest-call-first.
+  No auth and no live deploy, matching this repo's existing posture (see
+  Deployment policy); fine for a recorded local walkthrough, not for
+  exposing publicly. `scripts/seed_demo_data.py` inserts a handful of
+  realistic demo rows (a qualified+booked call with an SMS thread, a
+  qualified call awaiting self-booking, an unqualified call, an escalated
+  call) straight into the DB for exercising the dashboard without a live
+  Retell/Twilio pipeline; idempotent, safe to rerun.
+
 Still open, matching the five-step architecture above:
 
-- The Next.js dashboard (RR-10) — including the booking page the SMS link
-  above is a placeholder for.
+- The booking page the SMS follow-up link is a placeholder for (RR-10 was
+  scoped to the calls dashboard only; the booking page itself is a
+  separate, not-yet-started task).

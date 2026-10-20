@@ -21,7 +21,10 @@ replies to the outbound follow-up text (``app/sms_outbound.py``, chained off
 the same ``run_call_analysis`` run as RR-7's HubSpot sync). See
 ``app/sms_inbound.py`` for the (deliberately minimal) reply-handling logic.
 
-Still out of scope here (separate task): the dashboard (RR-10).
+RR-10 adds the dashboard's read API (``app/dashboard_api.py``, mounted
+below): read-only ``GET /api/calls`` / ``GET /api/calls/{id}`` endpoints the
+Next.js dashboard (``dashboard/``) reads from, server-to-server. No changes
+to the Retell/Twilio/HubSpot integration logic above.
 """
 
 import logging
@@ -34,6 +37,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.calls import get_or_create_call, ms_to_datetime
+from app.dashboard_api import router as dashboard_api_router
 from app.db import get_db
 from app.models import ActionLog, Call
 from app.post_call_analysis import run_call_analysis
@@ -49,6 +53,7 @@ logger = logging.getLogger("ringroute")
 
 app = FastAPI(title="RingRoute")
 app.include_router(retell_tools_router)
+app.include_router(dashboard_api_router)
 
 RETELL_API_KEY = os.environ.get("RETELL_API_KEY")
 

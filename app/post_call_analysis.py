@@ -1,0 +1,345 @@
+"""Real post-call analysis for RingRoute (RR-6).
+
+Replaces the RR-4 placeholder — which just mapped Retell's own generic
+``call_analysis.call_successful`` boolean onto ``calls.qualification_score``
+— with a structured summary and qualification score generated ourselves from
+the raw transcript, via a Claude tool-use call. This reflects what *this*
+business actually cares about (per the qualification flow documented in
+``retell/agent_config.md``/``retell/conversation_flow.json``: caller name,
+callback number, service needed, urgency, whether a slot was booked), rather
+than Retell's one-size-fits-all success flag.
+
+## Trigger point: ``call_ended``, not ``call_analyzed``
+
+``app/retell_webhook.py``'s ``call_ended`` handler already saves
+``call.transcript`` (confirmed present on that event back in RR-4). That is
+the only input this module needs, so analysis runs there, as soon as the
+transcript exists — not on the later ``call_analyzed`` event, which carries
+Retell's *own* analysis (``call.call_analysis``) and is the thing this task
+is explicitly replacing. Waiting for ``call_analyzed`` would make our own
+scoring pipeline depend on Retell's analysis pipeline actually running and
+mean an extra round of webhook latency for no benefit, since nothing on
+``call_analyzed`` is needed here. ``call_analyzed`` is still accepted and
+deduplicated by the webhook (so it doesn't log as "unhandled" or break a
+subscription that includes it) — it just no longer writes anything into
+``calls.summary``/``calls.qualification_score``; see ``app/main.py``.
+
+## Sync vs. background
+
+The LLM call runs via ``fastapi.BackgroundTasks`` (scheduled in
+``app/main.py``, executed by ``run_call_analysis`` below) rather than inline
+in the webhook handler, so a slow/rate-limited Claude request never holds
+open Retell's webhook response (Retell expects a prompt bare 2xx and retries
+on timeout, which would otherwise risk *more* duplicate deliveries, not
+fewer). It also runs instead of a Redis-backed queue/worker: for this demo's
+scope, a true queue buys durability across process restarts and independent
+retry scheduling, at the cost of a worker process, task (de)serialization,
+and its own failure monitoring — complexity this single-process demo doesn't
+need. The existing ``action_log`` idempotency gate (below) already prevents
+double-processing on a replayed webhook, which was the actual correctness
+requirement; a crash mid-analysis just leaves ``summary``/
+``qualification_score`` unset, same as if the LLM call had never run, and
+isn't retried automatically. That's an acceptable, documented tradeoff here,
+not an oversight — the same tradeoff the existing ``call_started``/
+``call_ended`` field updates already make (they too run only once, right
+after the ``action_log`` row commits, with no automatic retry of the DB
+write itself).
+
+## Idempotency
+
+No new mechanism: this reuses the ``action_log`` unique-constraint pattern
+already in ``app/retell_webhook.py``. The ``(retell_call_id, event)`` row is
+inserted *before* ``_apply_event`` runs, so a retried ``call_ended``
+delivery never reaches the point where the background analysis task gets
+scheduled — the duplicate is caught by the ``uq_action_log_external_event_id``
+constraint first. Nothing here re-checks "have I already analyzed this
+call": that's deliberate, since the single existing gate already covers it
+and a second check would just be the same guarantee reimplemented twice.
+
+## Structured output mechanism: a strict tool call, not free-text JSON
+
+``record_call_analysis`` is declared as a real tool with ``strict: true`` and
+an explicit JSON Schema (``additionalProperties: false`` + ``required``).
+Per Anthropic's current docs (``output_config``/strict-tool-use reference
+bundled with this session's ``claude-api`` skill, cross-checked against the
+installed ``anthropic`` 1.17.0 SDK's ``messages.create`` signature): with
+``strict: true``, the API itself guarantees ``tool_use.input`` validates
+against the schema — not "ask nicely for JSON and hope ``json.loads``
+succeeds downstream." ``tool_choice`` is left at ``{"type": "auto"}``
+(default) rather than forced (``{"type": "tool", "name": ...}``): forcing a
+tool call is a hard 400 on Claude Opus 5.5 and current-generation Sonnet
+(the model this module defaults to) per that same reference, so the
+"forced" half of the guarantee instead comes from the system prompt's
+explicit instruction to always call the tool, with ``strict`` guaranteeing
+*that* call's shape once made.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from dataclasses import dataclass
+
+from app.db import SessionLocal
+from app.models import Call
+
+logger = logging.getLogger("ringroute")
+
+# No user-specified model for this task; defaults to the current Opus per
+# this session's claude-api skill guidance ("always claude-opus-5-5 unless
+# told otherwise"). Overridable via env for cost reasons in a non-demo
+# deployment without touching code.
+ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_ANALYSIS_MODEL", "claude-opus-5-5")
+
+_URGENCY_VALUES = ["emergency", "this_week", "flexible", "just_researching", "unknown"]
+
+ANALYSIS_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "qualification_score": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": (
+                "0.0-1.0: how likely this call is a genuine, actionable lead for "
+                "the business — not a generic 'did the call go well' flag. "
+                "0.0 = spam/wrong number/solicitor/explicitly not interested; "
+                "~0.5 = real interest but missing contact info, service detail, "
+                "or otherwise incomplete; 1.0 = a real caller with a clear "
+                "service need, a reachable callback number, and ideally a "
+                "booked appointment."
+            ),
+        },
+        "summary": {
+            "type": "string",
+            "description": "2-4 plain-English sentences a human can skim to know what this call was about and what happened.",
+        },
+        "is_qualified_lead": {
+            "type": "boolean",
+            "description": (
+                "True iff this is a genuine prospective customer with a real "
+                "service need — false for spam, wrong numbers, solicitors, or "
+                "a caller who said they weren't interested."
+            ),
+        },
+        "caller_name": {
+            "type": ["string", "null"],
+            "description": "The caller's name if they gave one, else null.",
+        },
+        "callback_number": {
+            "type": ["string", "null"],
+            "description": "A callback phone number if one was given or confirmed, else null.",
+        },
+        "service_requested": {
+            "type": ["string", "null"],
+            "description": "The service the caller asked about, in their own words, else null.",
+        },
+        "urgency": {
+            "type": "string",
+            "enum": _URGENCY_VALUES,
+            "description": (
+                "The caller's urgency/timeline, matching the qualification "
+                "flow's own enum (emergency/this_week/flexible/"
+                "just_researching), or 'unknown' if it was never established."
+            ),
+        },
+        "appointment_booked": {
+            "type": "boolean",
+            "description": "True iff the transcript shows a specific appointment slot was actually booked on this call (not just offered).",
+        },
+    },
+    "required": [
+        "qualification_score",
+        "summary",
+        "is_qualified_lead",
+        "caller_name",
+        "callback_number",
+        "service_requested",
+        "urgency",
+        "appointment_booked",
+    ],
+    "additionalProperties": False,
+}
+
+ANALYSIS_TOOL_NAME = "record_call_analysis"
+
+ANALYSIS_TOOL = {
+    "name": ANALYSIS_TOOL_NAME,
+    "description": (
+        "Record the structured analysis of one finished inbound call for "
+        "RingRoute's lead-qualification pipeline. Call this exactly once, "
+        "after reading the whole transcript."
+    ),
+    "strict": True,
+    "input_schema": ANALYSIS_JSON_SCHEMA,
+}
+
+SYSTEM_PROMPT = (
+    "You are RingRoute's post-call analyst for a service-business AI phone "
+    "receptionist. You will be given the full transcript of one finished "
+    "inbound call. Read it, then call the `record_call_analysis` tool "
+    "exactly once with your analysis — do not respond with plain text.\n\n"
+    "Judge the caller's genuine interest the way an experienced human "
+    "receptionist reviewing the call would: a caller who gives their name "
+    "but then says they're not interested, or who was clearly a wrong "
+    "number or a solicitor, is NOT a qualified lead even though the agent "
+    "may have collected some details. Base every field only on what the "
+    "transcript actually shows — never invent a name, number, service, or "
+    "urgency that wasn't stated."
+)
+
+
+class CallAnalysisError(RuntimeError):
+    """Raised when Claude's response doesn't contain the expected tool call."""
+
+
+@dataclass
+class CallAnalysis:
+    qualification_score: float
+    summary: str
+    is_qualified_lead: bool
+    caller_name: str | None
+    callback_number: str | None
+    service_requested: str | None
+    urgency: str
+    appointment_booked: bool
+
+    @classmethod
+    def from_tool_input(cls, data: dict) -> "CallAnalysis":
+        score = float(data["qualification_score"])
+        score = max(0.0, min(1.0, score))  # clamp — the schema asks for 0-1 but doesn't enforce it client-side
+        urgency = data.get("urgency") or "unknown"
+        if urgency not in _URGENCY_VALUES:
+            urgency = "unknown"
+        return cls(
+            qualification_score=score,
+            summary=str(data["summary"]).strip(),
+            is_qualified_lead=bool(data["is_qualified_lead"]),
+            caller_name=data.get("caller_name") or None,
+            callback_number=data.get("callback_number") or None,
+            service_requested=data.get("service_requested") or None,
+            urgency=urgency,
+            appointment_booked=bool(data.get("appointment_booked", False)),
+        )
+
+    @classmethod
+    def empty_transcript(cls) -> "CallAnalysis":
+        """Fallback when a call ended with no transcript to analyze — no LLM call made."""
+        return cls(
+            qualification_score=0.0,
+            summary="Call ended with no transcript captured.",
+            is_qualified_lead=False,
+            caller_name=None,
+            callback_number=None,
+            service_requested=None,
+            urgency="unknown",
+            appointment_booked=False,
+        )
+
+    def render_summary_text(self) -> str:
+        """Flatten this into the single ``calls.summary`` text column.
+
+        ``calls`` has no columns for the individual structured fields, and
+        RR-6 is scoped to not add any (see the module docstring) — this is
+        the one place that decides how they're folded into the existing
+        ``summary``/``qualification_score`` pair so nothing the LLM captured
+        is silently dropped on the floor.
+        """
+        details = (
+            f"Lead: {'qualified' if self.is_qualified_lead else 'not qualified'} | "
+            f"Service: {self.service_requested or 'not stated'} | "
+            f"Urgency: {self.urgency} | "
+            f"Caller: {self.caller_name or 'not given'} | "
+            f"Callback: {self.callback_number or 'not given'} | "
+            f"Appointment booked: {'yes' if self.appointment_booked else 'no'}"
+        )
+        return f"{self.summary}\n{details}"
+
+
+def build_messages(transcript: str) -> list[dict]:
+    return [{"role": "user", "content": f"Call transcript:\n\n{transcript}"}]
+
+
+def _get_client():
+    """Construct the real Anthropic client. Overridden in tests via ``client=``."""
+    import anthropic
+
+    return anthropic.Anthropic()  # resolves ANTHROPIC_API_KEY from the environment
+
+
+def analyze_transcript(transcript: str, *, client=None) -> CallAnalysis:
+    """Run the structured-output analysis call for one transcript.
+
+    ``client`` is the test seam: pass a fake object exposing
+    ``.messages.create(...)`` to verify prompt-building and result-parsing
+    without a real Anthropic account. With no transcript, this short-circuits
+    with no API call at all.
+    """
+    if not transcript or not transcript.strip():
+        return CallAnalysis.empty_transcript()
+
+    client = client or _get_client()
+    response = client.messages.create(
+        model=ANTHROPIC_MODEL,
+        max_tokens=1024,
+        system=SYSTEM_PROMPT,
+        messages=build_messages(transcript),
+        tools=[ANALYSIS_TOOL],
+        tool_choice={"type": "auto"},
+    )
+
+    tool_use = next(
+        (
+            block
+            for block in response.content
+            if getattr(block, "type", None) == "tool_use" and getattr(block, "name", None) == ANALYSIS_TOOL_NAME
+        ),
+        None,
+    )
+    if tool_use is None:
+        raise CallAnalysisError(
+            f"Claude did not call {ANALYSIS_TOOL_NAME}; stop_reason={getattr(response, 'stop_reason', None)!r}"
+        )
+
+    tool_input = tool_use.input
+    if isinstance(tool_input, str):
+        # Defensive: strict mode guarantees validity, but inputs always arrive
+        # as JSON text over the wire — never string-match it, always parse it.
+        tool_input = json.loads(tool_input)
+    return CallAnalysis.from_tool_input(tool_input)
+
+
+def run_call_analysis(call_id: int, transcript: str, *, client=None, session_factory=None) -> None:
+    """Background-task entry point: analyze one call and persist the result.
+
+    Opens its own DB session rather than reusing the webhook request's
+    (which FastAPI tears down once the request-handling path operation
+    returns, before background tasks run) — looks the ``Call`` row back up
+    by id instead of being handed the ORM object from the request.
+
+    Never raises: a failure here (LLM error, malformed response, DB error)
+    is logged and swallowed so it can't crash the background-task runner —
+    see the module docstring's "Sync vs. background" section for the
+    resulting retry tradeoff.
+    """
+    session_factory = session_factory or SessionLocal
+    db = session_factory()
+    try:
+        call_row = db.query(Call).filter(Call.id == call_id).one_or_none()
+        if call_row is None:
+            logger.warning("run_call_analysis: no Call row for id=%s; skipping", call_id)
+            return
+
+        try:
+            analysis = analyze_transcript(transcript, client=client)
+        except Exception:
+            logger.exception("Post-call LLM analysis failed for call_id=%s", call_id)
+            return
+
+        call_row.summary = analysis.render_summary_text()
+        call_row.qualification_score = analysis.qualification_score
+        db.add(call_row)
+        db.commit()
+    finally:
+        db.close()

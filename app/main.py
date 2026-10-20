@@ -8,8 +8,14 @@ Retell-specific: signature-verified per Retell's documented HMAC scheme (see
 unique ``external_event_id`` constraint so a retried delivery doesn't get
 reprocessed.
 
+RR-6 adds real post-call analysis: once ``call_ended`` lands with a
+transcript, a Claude tool-use call generates a structured summary and
+qualification score (``app/post_call_analysis.py``), replacing the earlier
+placeholder that just mirrored Retell's own ``call_analysis.call_successful``
+boolean on the later ``call_analyzed`` event.
+
 Still out of scope here (separate tasks): booking/availability tool-calling
-endpoints (RR-5), CRM sync (RR-7), SMS (RR-8).
+endpoints (RR-5, already added), CRM sync (RR-7), SMS (RR-8).
 """
 
 import logging
@@ -17,13 +23,14 @@ import os
 from datetime import datetime
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, Request, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.calls import get_or_create_call, ms_to_datetime
 from app.db import get_db
 from app.models import ActionLog, Call
+from app.post_call_analysis import run_call_analysis
 from app.retell_tools import router as retell_tools_router
 from app.retell_webhook import SIGNATURE_HEADER, verify_signature
 
@@ -68,7 +75,7 @@ def _get_or_create_call(db: Session, call_payload: dict) -> Call:
     )
 
 
-def _apply_event(db: Session, event: str, call_row: Call, call_payload: dict) -> None:
+def _apply_event(db: Session, event: str, call_row: Call, call_payload: dict, background_tasks: BackgroundTasks) -> None:
     if event == "call_started":
         call_row.status = "in_progress"
         if call_payload.get("start_timestamp") is not None:
@@ -81,11 +88,20 @@ def _apply_event(db: Session, event: str, call_row: Call, call_payload: dict) ->
         if call_payload.get("transcript") is not None:
             call_row.transcript = call_payload["transcript"]
     elif event == "call_analyzed":
-        call_analysis = call_payload.get("call_analysis") or {}
-        if call_analysis.get("call_summary") is not None:
-            call_row.summary = call_analysis["call_summary"]
-        if call_analysis.get("call_successful") is not None:
-            call_row.qualification_score = 1.0 if call_analysis["call_successful"] else 0.0
+        # RR-6: this no longer mirrors Retell's own call_analysis.call_summary/
+        # call_successful into calls.summary/qualification_score — those were
+        # a placeholder. Our own structured analysis (app/post_call_analysis.py)
+        # is already scheduled off call_ended, as soon as the transcript is
+        # available, which is a better signal for this business's
+        # qualification flow than Retell's generic success flag. call_analyzed
+        # is still accepted and deduplicated here (see the action_log check
+        # below) so a webhook subscription that includes it doesn't log as
+        # "unhandled" — there's just nothing left to persist from it.
+        logger.info(
+            "call_analyzed received for retell_call_id=%s; no-op (RR-6 analysis already runs off call_ended)",
+            call_row.retell_call_id,
+        )
+        return
     else:
         logger.info("Received unhandled Retell event type: %s", event)
         return
@@ -93,17 +109,24 @@ def _apply_event(db: Session, event: str, call_row: Call, call_payload: dict) ->
     db.add(call_row)
     db.commit()
 
+    if event == "call_ended" and call_row.transcript:
+        background_tasks.add_task(run_call_analysis, call_row.id, call_row.transcript)
+
 
 @app.post("/webhook/retell")
-async def retell_webhook(request: Request, db: Session = Depends(get_db)) -> Response:
+async def retell_webhook(request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db)) -> Response:
     """Retell call-lifecycle webhook receiver.
 
     Verifies the ``X-Retell-Signature`` header per Retell's documented
     HMAC-SHA256 scheme, then records/updates the corresponding ``calls`` row
-    for ``call_started``, ``call_ended``, and ``call_analyzed`` events.
-    Idempotent: a replayed event (same call + event type) is caught by the
-    unique constraint on ``action_log.external_event_id`` and is not
-    reprocessed.
+    for ``call_started``, ``call_ended``, and ``call_analyzed`` events. On
+    ``call_ended``, also schedules the real post-call analysis (RR-6, see
+    ``app/post_call_analysis.py``) as a background task so a slow LLM call
+    never holds the webhook response open. Idempotent: a replayed event
+    (same call + event type) is caught by the unique constraint on
+    ``action_log.external_event_id`` and is not reprocessed — which also
+    means the background analysis task is never (re-)scheduled for a
+    duplicate delivery.
 
     Per Retell's docs, the expected response is a bare 2xx with no body.
     """
@@ -143,5 +166,5 @@ async def retell_webhook(request: Request, db: Session = Depends(get_db)) -> Res
         logger.info("Duplicate Retell webhook event %s; not reprocessing", external_event_id)
         return Response(status_code=204)
 
-    _apply_event(db, event, call_row, call_payload)
+    _apply_event(db, event, call_row, call_payload, background_tasks)
     return Response(status_code=204)

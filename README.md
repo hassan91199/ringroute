@@ -68,6 +68,15 @@ Done so far:
   behind the same `X-Retell-Signature` verification as the webhook, backed
   by a hardcoded Mon-Fri/9-5/1-hour-slot policy (`app/scheduling.py`) with no
   external calendar integration.
+- Real post-call analysis (`app/post_call_analysis.py`): once `call_ended`
+  lands with a transcript, a Claude tool-use call generates a structured
+  summary and qualification score tailored to this business's qualification
+  flow (lead quality, service requested, urgency, booking outcome), stored
+  in `calls.summary`/`calls.qualification_score`. Runs as a background task
+  off the webhook request, gated by the same `action_log` idempotency check
+  so a replayed webhook never re-runs (and re-bills) the LLM call. Replaces
+  the earlier placeholder that just mirrored Retell's own generic
+  `call_analysis.call_successful` boolean.
 
 Still open, matching the five-step architecture above:
 

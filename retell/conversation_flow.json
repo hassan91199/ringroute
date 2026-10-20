@@ -1,0 +1,220 @@
+{
+  "start_speaker": "agent",
+  "model_choice": {
+    "type": "cascading",
+    "model": "gpt-4o"
+  },
+  "model_temperature": 0.2,
+  "start_node_id": "node-greeting",
+  "default_dynamic_variables": {
+    "business_name": "this business",
+    "business_type": "service business"
+  },
+  "global_prompt": "You are the virtual receptionist for {{business_name}}, a {{business_type}}. Your only job on this call is a qualification intake: greet the caller, understand why they're calling, and collect their name, callback number, the service they need, and how urgent it is. Speak naturally and briefly — one or two sentences at a time, never a list read-back. You must NEVER check calendar availability, offer or confirm a specific appointment time or date, quote a price, or invoke any booking/scheduling tool — none exists on this call. If the caller asks about availability, pricing, or wants to book right now, tell them a team member will cover that when they follow up. If the caller becomes upset or asks for a human immediately, acknowledge that and move straight to the closing message.",
+  "nodes": [
+    {
+      "id": "node-greeting",
+      "name": "Greeting + reason for call",
+      "type": "conversation",
+      "display_position": { "x": 0, "y": 0 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Greet the caller warmly and briefly, identify yourself as the virtual receptionist for {{business_name}}, and ask what they're calling about today."
+      },
+      "edges": [
+        {
+          "id": "edge-greeting-qualified",
+          "destination_node_id": "node-collect-contact",
+          "transition_condition": {
+            "type": "prompt",
+            "prompt": "The caller described a specific service need or problem that this business could plausibly help with."
+          }
+        },
+        {
+          "id": "edge-greeting-unqualified",
+          "destination_node_id": "node-unqualified",
+          "transition_condition": {
+            "type": "prompt",
+            "prompt": "The caller is clearly not a fit for this business — e.g. a wrong number, an unrelated request, a sales/solicitation call, or asking for a specific person who doesn't work here."
+          }
+        }
+      ],
+      "else_edge": {
+        "id": "edge-greeting-unclear",
+        "destination_node_id": "node-clarify-need",
+        "transition_condition": { "type": "prompt", "prompt": "Else" }
+      }
+    },
+    {
+      "id": "node-clarify-need",
+      "name": "Clarify need (one retry)",
+      "type": "conversation",
+      "display_position": { "x": 0, "y": 1 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Politely ask the caller to clarify what service or help they're looking for today."
+      },
+      "edges": [
+        {
+          "id": "edge-clarify-qualified",
+          "destination_node_id": "node-collect-contact",
+          "transition_condition": {
+            "type": "prompt",
+            "prompt": "The caller described a specific service need or problem that this business could plausibly help with."
+          }
+        }
+      ],
+      "else_edge": {
+        "id": "edge-clarify-unqualified",
+        "destination_node_id": "node-unqualified",
+        "transition_condition": { "type": "prompt", "prompt": "Else" }
+      }
+    },
+    {
+      "id": "node-collect-contact",
+      "name": "Collect name + callback number",
+      "type": "conversation",
+      "display_position": { "x": 0, "y": 2 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Ask for the caller's full name and the best phone number to call them back on."
+      },
+      "always_edge": {
+        "id": "edge-contact-to-service",
+        "destination_node_id": "node-collect-service-details",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-collect-service-details",
+      "name": "Collect service needed",
+      "type": "conversation",
+      "display_position": { "x": 0, "y": 3 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Ask what specific service they need and any relevant details (what's wrong, what kind of appointment, location, etc.)."
+      },
+      "always_edge": {
+        "id": "edge-service-to-urgency",
+        "destination_node_id": "node-collect-urgency",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-collect-urgency",
+      "name": "Collect urgency / timeline",
+      "type": "conversation",
+      "display_position": { "x": 0, "y": 4 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Ask how urgent this is — today/emergency, sometime this week, or just exploring options for later — so the team can prioritize the callback."
+      },
+      "always_edge": {
+        "id": "edge-urgency-to-extract",
+        "destination_node_id": "node-extract-variables",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-extract-variables",
+      "name": "Extract structured qualification data",
+      "type": "extract_dynamic_variables",
+      "display_position": { "x": 0, "y": 5 },
+      "variables": [
+        {
+          "type": "string",
+          "name": "caller_name",
+          "description": "The caller's full name as given during the call."
+        },
+        {
+          "type": "string",
+          "name": "callback_number",
+          "description": "The best phone number to reach the caller back on, as given during the call."
+        },
+        {
+          "type": "string",
+          "name": "service_needed",
+          "description": "The service or help the caller is requesting, in their own words."
+        },
+        {
+          "type": "enum",
+          "name": "urgency",
+          "description": "How urgent the caller's request is.",
+          "choices": ["emergency", "this_week", "flexible", "just_researching"]
+        }
+      ],
+      "always_edge": {
+        "id": "edge-extract-to-confirm",
+        "destination_node_id": "node-confirm",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-confirm",
+      "name": "Confirm captured details",
+      "type": "conversation",
+      "display_position": { "x": 0, "y": 6 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Briefly read back the caller's name, callback number, service needed, and urgency to confirm it's correct, and ask them to correct anything that's wrong."
+      },
+      "edges": [
+        {
+          "id": "edge-confirm-corrected",
+          "destination_node_id": "node-collect-contact",
+          "transition_condition": {
+            "type": "prompt",
+            "prompt": "The caller says one or more of the details read back were wrong and wants to correct them."
+          }
+        }
+      ],
+      "else_edge": {
+        "id": "edge-confirm-accepted",
+        "destination_node_id": "node-closing",
+        "transition_condition": { "type": "prompt", "prompt": "Else" }
+      }
+    },
+    {
+      "id": "node-closing",
+      "name": "Closing (qualified)",
+      "type": "conversation",
+      "display_position": { "x": 0, "y": 7 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Thank the caller, let them know their request has been noted and a member of the {{business_name}} team will follow up with them shortly, typically within one business day. Do not offer to book a specific appointment time or promise availability — only say someone will follow up."
+      },
+      "always_edge": {
+        "id": "edge-closing-to-end",
+        "destination_node_id": "node-end-qualified",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-end-qualified",
+      "name": "End call (qualified)",
+      "type": "end",
+      "display_position": { "x": 0, "y": 8 }
+    },
+    {
+      "id": "node-unqualified",
+      "name": "Closing (not a fit)",
+      "type": "conversation",
+      "display_position": { "x": 1, "y": 1 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Politely let the caller know this doesn't look like something the team can help with over this line, apologize for the inconvenience, and mention a team member may still follow up if appropriate. Do not argue if the caller disagrees."
+      },
+      "always_edge": {
+        "id": "edge-unqualified-to-end",
+        "destination_node_id": "node-end-unqualified",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-end-unqualified",
+      "name": "End call (not a fit)",
+      "type": "end",
+      "display_position": { "x": 1, "y": 2 }
+    }
+  ]
+}

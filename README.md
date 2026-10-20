@@ -47,12 +47,24 @@ its own.
 
 ## Status
 
-Early scaffold plus a Postgres schema. The `calls`, `leads`, and `action_log` tables
-(with Alembic migrations) are in place; webhook handling, Retell/Vapi integration, CRM
-sync, and SMS logic are not implemented yet. Two product decisions are still open and
-deliberately unmade here:
+Voice platform and CRM are decided: **Retell AI** for the voice agent, **HubSpot** for
+the CRM. The `calls`, `leads`, and `action_log` tables (with Alembic migrations) are in
+place, and `leads.hubspot_contact_id` already reflects the CRM choice.
 
-- Which voice AI platform to build on (Retell AI vs. Vapi).
-- Which CRM to integrate with.
+Done so far:
 
-Both are pending a follow-up pass once a direction is picked.
+- Postgres schema + migrations for `calls`, `leads`, `action_log`.
+- Retell agent config: a versioned, non-tool-calling inbound qualification flow
+  (`retell/agent_config.md`, `retell/agent_config.json`,
+  `retell/conversation_flow.json`) that greets the caller, qualifies them, and
+  collects name/callback number/service/urgency for a human follow-up.
+- A real inbound webhook receiver (`/webhook/retell`) that verifies Retell's
+  signature, records `call_started`/`call_ended`/`call_analyzed` events into `calls`,
+  and uses `action_log` to make replayed deliveries a no-op.
+
+Still open, matching the five-step architecture above:
+
+- Mid-call tool use (availability check, lead upsert, booking).
+- CRM sync to HubSpot.
+- Twilio SMS follow-up.
+- The Next.js dashboard.

@@ -1,0 +1,55 @@
+{
+  "agent_name": "RingRoute Inbound Qualification Agent",
+  "response_engine": {
+    "type": "conversation-flow",
+    "conversation_flow_id": "REPLACE_WITH_CONVERSATION_FLOW_ID_RETURNED_BY_POST_/create-conversation-flow",
+    "version": null
+  },
+  "voice_id": "retell-Cimo",
+  "language": "en-US",
+  "timezone": "America/Los_Angeles",
+  "webhook_url": "REPLACE_WITH_DEPLOYED_HOST/webhook/retell",
+  "webhook_events": ["call_started", "call_ended", "call_analyzed"],
+  "webhook_timeout_ms": 10000,
+  "responsiveness": 1,
+  "interruption_sensitivity": 0.6,
+  "enable_backchannel": true,
+  "reminder_trigger_ms": 10000,
+  "reminder_max_count": 1,
+  "end_call_after_silence_ms": 30000,
+  "max_call_duration_ms": 900000,
+  "voicemail_option": {
+    "action": {
+      "type": "static_text",
+      "text": "Hi, you've reached {{business_name}}. Sorry we missed your call — please leave your name, number, and what you need, and we'll call you back."
+    }
+  },
+  "post_call_analysis_model": "gpt-4o",
+  "post_call_analysis_data": [
+    { "type": "system-presets", "name": "call_summary" },
+    { "type": "system-presets", "name": "call_successful" },
+    { "type": "system-presets", "name": "user_sentiment" },
+    {
+      "type": "string",
+      "name": "caller_name",
+      "description": "The caller's full name as given during the call."
+    },
+    {
+      "type": "string",
+      "name": "callback_number",
+      "description": "Best phone number to reach the caller back on, as given during the call."
+    },
+    {
+      "type": "string",
+      "name": "service_needed",
+      "description": "The service or help the caller requested, in their own words."
+    },
+    {
+      "type": "enum",
+      "name": "urgency",
+      "description": "How urgent the caller's request is.",
+      "choices": ["emergency", "this_week", "flexible", "just_researching"]
+    }
+  ],
+  "data_storage_setting": "everything"
+}

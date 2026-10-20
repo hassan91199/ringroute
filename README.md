@@ -53,18 +53,24 @@ place, and `leads.hubspot_contact_id` already reflects the CRM choice.
 
 Done so far:
 
-- Postgres schema + migrations for `calls`, `leads`, `action_log`.
-- Retell agent config: a versioned, non-tool-calling inbound qualification flow
+- Postgres schema + migrations for `calls`, `leads`, `appointments`, `action_log`.
+- Retell agent config: a versioned inbound qualification + booking flow
   (`retell/agent_config.md`, `retell/agent_config.json`,
-  `retell/conversation_flow.json`) that greets the caller, qualifies them, and
-  collects name/callback number/service/urgency for a human follow-up.
+  `retell/conversation_flow.json`) that greets the caller, qualifies them,
+  collects name/callback number/service/urgency for a human follow-up, and —
+  via three mid-call tool calls — can save the lead, check a fixed
+  business-hours schedule, and book a specific slot on the call itself.
 - A real inbound webhook receiver (`/webhook/retell`) that verifies Retell's
   signature, records `call_started`/`call_ended`/`call_analyzed` events into `calls`,
   and uses `action_log` to make replayed deliveries a no-op.
+- Mid-call tool-calling endpoints (`app/retell_tools.py`:
+  `/tools/check-availability`, `/tools/upsert-lead`, `/tools/book-slot`)
+  behind the same `X-Retell-Signature` verification as the webhook, backed
+  by a hardcoded Mon-Fri/9-5/1-hour-slot policy (`app/scheduling.py`) with no
+  external calendar integration.
 
 Still open, matching the five-step architecture above:
 
-- Mid-call tool use (availability check, lead upsert, booking).
 - CRM sync to HubSpot.
 - Twilio SMS follow-up.
 - The Next.js dashboard.

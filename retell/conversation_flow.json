@@ -10,7 +10,93 @@
     "business_name": "this business",
     "business_type": "service business"
   },
-  "global_prompt": "You are the virtual receptionist for {{business_name}}, a {{business_type}}. Your only job on this call is a qualification intake: greet the caller, understand why they're calling, and collect their name, callback number, the service they need, and how urgent it is. Speak naturally and briefly — one or two sentences at a time, never a list read-back. You must NEVER check calendar availability, offer or confirm a specific appointment time or date, quote a price, or invoke any booking/scheduling tool — none exists on this call. If the caller asks about availability, pricing, or wants to book right now, tell them a team member will cover that when they follow up. If the caller becomes upset or asks for a human immediately, acknowledge that and move straight to the closing message.",
+  "tools": [
+    {
+      "tool_id": "tool-check-availability",
+      "type": "custom",
+      "name": "check_availability",
+      "description": "Check open business-hours appointment slots for a day, or whether one specific requested date/time is free. Must be called before ever telling the caller a time is open — never guess or assume.",
+      "url": "REPLACE_WITH_DEPLOYED_HOST/tools/check-availability",
+      "method": "POST",
+      "timeout_ms": 10000,
+      "max_retry": 0,
+      "speak_during_execution": true,
+      "execution_message_description": "Let the caller know you're checking the schedule.",
+      "execution_message_type": "prompt",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "date": {
+            "type": "string",
+            "description": "The day to check, as YYYY-MM-DD, if the caller hasn't proposed a specific time yet."
+          },
+          "start_time": {
+            "type": "string",
+            "description": "A specific requested appointment start time the caller proposed, as an ISO-8601 datetime, e.g. 2026-10-22T14:00:00."
+          }
+        }
+      },
+      "response_variables": {
+        "requested_slot_available": "requested_slot_available",
+        "available_slots": "slots"
+      }
+    },
+    {
+      "tool_id": "tool-upsert-lead",
+      "type": "custom",
+      "name": "upsert_lead",
+      "description": "Save or update the caller's lead record (name, callback number, email, urgency) tied to this call. Call this as soon as contact details are collected, and again whenever the caller corrects something or gives an email.",
+      "url": "REPLACE_WITH_DEPLOYED_HOST/tools/upsert-lead",
+      "method": "POST",
+      "timeout_ms": 10000,
+      "max_retry": 0,
+      "speak_during_execution": false,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "description": "The caller's full name." },
+          "phone": { "type": "string", "description": "The caller's callback phone number." },
+          "email": { "type": "string", "description": "The caller's email address, if given." },
+          "urgency": {
+            "type": "string",
+            "enum": ["emergency", "this_week", "flexible", "just_researching"],
+            "description": "How urgent the caller's request is."
+          }
+        }
+      },
+      "response_variables": {
+        "lead_id": "lead_id"
+      }
+    },
+    {
+      "tool_id": "tool-book-slot",
+      "type": "custom",
+      "name": "book_slot",
+      "description": "Book the caller's lead into a specific business-hours appointment slot. Only call this after check_availability confirmed that exact slot was open and the caller explicitly agreed to it. This re-checks availability server-side, so it can still come back unavailable if someone else just took the slot.",
+      "url": "REPLACE_WITH_DEPLOYED_HOST/tools/book-slot",
+      "method": "POST",
+      "timeout_ms": 10000,
+      "max_retry": 0,
+      "speak_during_execution": true,
+      "execution_message_description": "Let the caller know you're locking in the appointment time.",
+      "execution_message_type": "prompt",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "start_time": {
+            "type": "string",
+            "description": "The appointment start time the caller agreed to, as an ISO-8601 datetime, e.g. 2026-10-22T14:00:00."
+          }
+        },
+        "required": ["start_time"]
+      },
+      "response_variables": {
+        "booked": "booked",
+        "booking_reason": "reason"
+      }
+    }
+  ],
+  "global_prompt": "You are the virtual receptionist for {{business_name}}, a {{business_type}}. Your job on this call is a qualification intake and — once the caller's contact details are on file — optionally scheduling a specific appointment slot. Speak naturally and briefly — one or two sentences at a time, never a list read-back. You have three tools: check_availability, upsert_lead, and book_slot. NEVER state, imply, or confirm that a specific appointment time is open or booked unless a tool call actually returned that result earlier in THIS call — never guess, assume, or recall a slot from some other call. NEVER quote a price — that's always 'a team member will cover that when they follow up.' Call upsert_lead as soon as you have the caller's name and callback number, and again any time those details are corrected or you learn their email. Only call check_availability once the caller has proposed a specific day/time or asked what's open, and only call book_slot after check_availability confirmed that exact slot was open and the caller explicitly agreed to it — book_slot re-checks availability itself and can still come back as unavailable if someone else just took it; if so, apologize and offer another time rather than insisting it should have worked. If the caller becomes upset or asks for a human immediately, acknowledge that and move straight to the closing message.",
   "nodes": [
     {
       "id": "node-greeting",
@@ -144,7 +230,21 @@
         }
       ],
       "always_edge": {
-        "id": "edge-extract-to-confirm",
+        "id": "edge-extract-to-upsert-lead",
+        "destination_node_id": "node-upsert-lead",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-upsert-lead",
+      "name": "Save lead record (tool call)",
+      "type": "function",
+      "display_position": { "x": 0, "y": 5.5 },
+      "tool_id": "tool-upsert-lead",
+      "tool_type": "shared",
+      "wait_for_result": true,
+      "always_edge": {
+        "id": "edge-upsert-lead-to-confirm",
         "destination_node_id": "node-confirm",
         "transition_condition": { "type": "prompt", "prompt": "Always" }
       }
@@ -170,18 +270,161 @@
       ],
       "else_edge": {
         "id": "edge-confirm-accepted",
+        "destination_node_id": "node-offer-scheduling",
+        "transition_condition": { "type": "prompt", "prompt": "Else" }
+      }
+    },
+    {
+      "id": "node-offer-scheduling",
+      "name": "Offer to schedule now",
+      "type": "conversation",
+      "display_position": { "x": 0, "y": 6.5 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Ask the caller if they'd like to schedule a specific appointment time right now, or would rather have a team member follow up to arrange it."
+      },
+      "edges": [
+        {
+          "id": "edge-offer-scheduling-yes",
+          "destination_node_id": "node-ask-preferred-time",
+          "transition_condition": {
+            "type": "prompt",
+            "prompt": "The caller wants to schedule a specific appointment time right now."
+          }
+        }
+      ],
+      "else_edge": {
+        "id": "edge-offer-scheduling-no",
         "destination_node_id": "node-closing",
         "transition_condition": { "type": "prompt", "prompt": "Else" }
       }
     },
     {
-      "id": "node-closing",
-      "name": "Closing (qualified)",
+      "id": "node-ask-preferred-time",
+      "name": "Ask preferred appointment time",
+      "type": "conversation",
+      "display_position": { "x": 0, "y": 6.6 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Ask what day and time works best for the caller's appointment."
+      },
+      "always_edge": {
+        "id": "edge-ask-time-to-check",
+        "destination_node_id": "node-check-availability",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-check-availability",
+      "name": "Check availability (tool call)",
+      "type": "function",
+      "display_position": { "x": 0, "y": 6.7 },
+      "tool_id": "tool-check-availability",
+      "tool_type": "shared",
+      "wait_for_result": true,
+      "edges": [
+        {
+          "id": "edge-check-availability-free",
+          "destination_node_id": "node-confirm-booking",
+          "transition_condition": {
+            "type": "prompt",
+            "prompt": "The check_availability tool result indicates the caller's requested slot is available (requested_slot_available is true)."
+          }
+        }
+      ],
+      "else_edge": {
+        "id": "edge-check-availability-unavailable",
+        "destination_node_id": "node-offer-alternative",
+        "transition_condition": { "type": "prompt", "prompt": "Else" }
+      }
+    },
+    {
+      "id": "node-confirm-booking",
+      "name": "Confirm before booking",
+      "type": "conversation",
+      "display_position": { "x": 0, "y": 6.8 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Confirm the specific day and time the caller just proposed, and ask them to confirm before you lock it in."
+      },
+      "always_edge": {
+        "id": "edge-confirm-booking-to-book",
+        "destination_node_id": "node-book-slot",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-book-slot",
+      "name": "Book slot (tool call)",
+      "type": "function",
+      "display_position": { "x": 0, "y": 6.9 },
+      "tool_id": "tool-book-slot",
+      "tool_type": "shared",
+      "wait_for_result": true,
+      "edges": [
+        {
+          "id": "edge-book-slot-success",
+          "destination_node_id": "node-closing-booked",
+          "transition_condition": {
+            "type": "prompt",
+            "prompt": "The book_slot tool result indicates the appointment was successfully booked (booked is true)."
+          }
+        }
+      ],
+      "else_edge": {
+        "id": "edge-book-slot-conflict",
+        "destination_node_id": "node-offer-alternative",
+        "transition_condition": { "type": "prompt", "prompt": "Else" }
+      }
+    },
+    {
+      "id": "node-offer-alternative",
+      "name": "Offer an alternative time",
+      "type": "conversation",
+      "display_position": { "x": 1, "y": 6.8 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Let the caller know the requested time isn't available (it may have just been booked moments ago) — mention a couple of open alternative slots from available_slots if any were returned, and ask if one of those works, or if they'd rather just have a team member follow up instead."
+      },
+      "edges": [
+        {
+          "id": "edge-offer-alternative-retry",
+          "destination_node_id": "node-ask-preferred-time",
+          "transition_condition": {
+            "type": "prompt",
+            "prompt": "The caller proposes a different day or time to check."
+          }
+        }
+      ],
+      "else_edge": {
+        "id": "edge-offer-alternative-giveup",
+        "destination_node_id": "node-closing",
+        "transition_condition": { "type": "prompt", "prompt": "Else" }
+      }
+    },
+    {
+      "id": "node-closing-booked",
+      "name": "Closing (booked)",
       "type": "conversation",
       "display_position": { "x": 0, "y": 7 },
       "instruction": {
         "type": "prompt",
-        "text": "Thank the caller, let them know their request has been noted and a member of the {{business_name}} team will follow up with them shortly, typically within one business day. Do not offer to book a specific appointment time or promise availability — only say someone will follow up."
+        "text": "Confirm the booked appointment's day and time back to the caller, thank them, and let them know they're all set — a confirmation will follow before the appointment."
+      },
+      "always_edge": {
+        "id": "edge-closing-booked-to-end",
+        "destination_node_id": "node-end-qualified",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-closing",
+      "name": "Closing (qualified, not booked)",
+      "type": "conversation",
+      "display_position": { "x": -1, "y": 7 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Thank the caller, let them know their request has been noted and a member of the {{business_name}} team will follow up with them shortly, typically within one business day. No appointment was booked on this call, so do not promise a specific time — only say someone will follow up."
       },
       "always_edge": {
         "id": "edge-closing-to-end",

@@ -14,15 +14,17 @@ endpoints (RR-5), CRM sync (RR-7), SMS (RR-8).
 
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Request, Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.calls import get_or_create_call, ms_to_datetime
 from app.db import get_db
 from app.models import ActionLog, Call
+from app.retell_tools import router as retell_tools_router
 from app.retell_webhook import SIGNATURE_HEADER, verify_signature
 
 load_dotenv()
@@ -31,6 +33,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ringroute")
 
 app = FastAPI(title="RingRoute")
+app.include_router(retell_tools_router)
 
 RETELL_API_KEY = os.environ.get("RETELL_API_KEY")
 
@@ -46,45 +49,35 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
-def _ms_to_datetime(ms) -> datetime | None:
-    if ms is None:
-        return None
-    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
-
-
 def _get_or_create_call(db: Session, call_payload: dict) -> Call:
     """Find the Call row for this Retell call, creating a bare one if needed.
 
-    This is safe to run on every delivery (including replays): it only
-    inserts when no row exists yet for ``retell_call_id``, so it never
-    duplicates a call row. Event-specific field updates are applied
-    separately, after the idempotency check.
+    Thin wrapper around the shared ``app.calls.get_or_create_call`` (also
+    used by the mid-call tool endpoints in ``app/retell_tools.py``, RR-5)
+    that adapts it to the webhook's ``call`` payload shape. This is safe to
+    run on every delivery (including replays): it only inserts when no row
+    exists yet for ``retell_call_id``, so it never duplicates a call row.
+    Event-specific field updates are applied separately, after the
+    idempotency check.
     """
-    retell_call_id = call_payload.get("call_id")
-    call_row = db.query(Call).filter(Call.retell_call_id == retell_call_id).one_or_none()
-    if call_row is None:
-        call_row = Call(
-            retell_call_id=retell_call_id,
-            direction=call_payload.get("direction") or "inbound",
-            status="registered",
-            started_at=_ms_to_datetime(call_payload.get("start_timestamp")) or datetime.utcnow(),
-        )
-        db.add(call_row)
-        db.commit()
-        db.refresh(call_row)
-    return call_row
+    return get_or_create_call(
+        db,
+        retell_call_id=call_payload.get("call_id"),
+        direction=call_payload.get("direction"),
+        start_timestamp_ms=call_payload.get("start_timestamp"),
+    )
 
 
 def _apply_event(db: Session, event: str, call_row: Call, call_payload: dict) -> None:
     if event == "call_started":
         call_row.status = "in_progress"
         if call_payload.get("start_timestamp") is not None:
-            call_row.started_at = _ms_to_datetime(call_payload["start_timestamp"])
+            call_row.started_at = ms_to_datetime(call_payload["start_timestamp"])
         if call_payload.get("direction"):
             call_row.direction = call_payload["direction"]
     elif event == "call_ended":
         call_row.status = "ended"
-        call_row.ended_at = _ms_to_datetime(call_payload.get("end_timestamp")) or datetime.utcnow()
+        call_row.ended_at = ms_to_datetime(call_payload.get("end_timestamp")) or datetime.utcnow()
         if call_payload.get("transcript") is not None:
             call_row.transcript = call_payload["transcript"]
     elif event == "call_analyzed":

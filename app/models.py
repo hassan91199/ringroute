@@ -7,6 +7,8 @@ Three core tables:
   repeated webhook for the same call can be detected.
 - ``leads``: the qualified lead captured during (or after) a call, including
   CRM sync state. HubSpot was chosen as the CRM (RR-2).
+- ``appointments``: a booked slot against the fixed business-hours policy in
+  ``app/scheduling.py``, created mid-call by ``/tools/book-slot`` (RR-5).
 - ``action_log``: an idempotency/action log. ``external_event_id`` carries a
   unique constraint, so inserting the same event twice raises an integrity
   error at the database level — callers use that to detect "already
@@ -58,6 +60,35 @@ class Lead(Base):
     hubspot_contact_id = Column(String, nullable=True)
     crm_synced = Column(Boolean, nullable=False, default=False)
     crm_synced_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+class Appointment(Base):
+    """A booked slot against the fixed business-hours policy (``app/scheduling.py``).
+
+    One row per booked appointment, created by the mid-call ``/tools/book-slot``
+    endpoint (RR-5). ``start_time``/``end_time`` are stored as naive UTC
+    datetimes — the same convention ``Call.started_at``/``ended_at`` already
+    use — converted from the fixed business timezone at the API boundary.
+
+    The unique constraint on ``start_time`` is the real double-booking guard:
+    the booking endpoint re-checks availability before inserting, but two
+    near-simultaneous requests for the same slot can both pass that check and
+    race to insert. The database constraint is what actually prevents a
+    double-book in that race; the application only turns the resulting
+    ``IntegrityError`` into a clean "conflict" response.
+    """
+
+    __tablename__ = "appointments"
+    __table_args__ = (UniqueConstraint("start_time", name="uq_appointments_start_time"),)
+
+    id = Column(Integer, primary_key=True)
+    call_id = Column(Integer, ForeignKey("calls.id"), nullable=False)
+    lead_id = Column(Integer, ForeignKey("leads.id"), nullable=False)
+    start_time = Column(DateTime, nullable=False)
+    end_time = Column(DateTime, nullable=False)
+    status = Column(String, nullable=False, default="booked", server_default="booked")
     created_at = Column(DateTime, nullable=False, server_default=func.now())
     updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
 

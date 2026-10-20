@@ -14,8 +14,14 @@ qualification score (``app/post_call_analysis.py``), replacing the earlier
 placeholder that just mirrored Retell's own ``call_analysis.call_successful``
 boolean on the later ``call_analyzed`` event.
 
-Still out of scope here (separate tasks): booking/availability tool-calling
-endpoints (RR-5, already added), CRM sync (RR-7), SMS (RR-8).
+RR-8 adds the inbound half of 2-way SMS: ``/webhook/twilio-sms``, a second,
+independent webhook receiver (different provider, different signature
+scheme — see ``app/twilio_signature.py``) that Twilio calls when a lead
+replies to the outbound follow-up text (``app/sms_outbound.py``, chained off
+the same ``run_call_analysis`` run as RR-7's HubSpot sync). See
+``app/sms_inbound.py`` for the (deliberately minimal) reply-handling logic.
+
+Still out of scope here (separate task): the dashboard (RR-10).
 """
 
 import logging
@@ -33,6 +39,8 @@ from app.models import ActionLog, Call
 from app.post_call_analysis import run_call_analysis
 from app.retell_tools import router as retell_tools_router
 from app.retell_webhook import SIGNATURE_HEADER, verify_signature
+from app.sms_inbound import handle_inbound_sms
+from app.twilio_signature import verify_twilio_signature
 
 load_dotenv()
 
@@ -168,3 +176,72 @@ async def retell_webhook(request: Request, background_tasks: BackgroundTasks, db
 
     _apply_event(db, event, call_row, call_payload, background_tasks)
     return Response(status_code=204)
+
+
+# Empty TwiML, used both for an accepted inbound SMS (no auto-reply desired)
+# and is otherwise N/A for a rejected one (those return a bare 401, not
+# TwiML — there's nothing to interpret if the signature didn't even verify).
+# Per Twilio's docs (https://www.twilio.com/docs/messaging/twiml — confirmed
+# live this session): a webhook response is run through the TwiML
+# interpreter and must be a root <Response> element; an empty <Response/>
+# with a text/xml Content-Type is the documented way to accept a message
+# with no automated reply (the docs state this explicitly for *status*
+# callbacks and don't separately confirm it for inbound-message webhooks,
+# but it's the same "accept, say nothing" case and content-type rule, and a
+# bare empty body risks Twilio treating it as invalid TwiML rather than "no
+# reply").
+_EMPTY_TWIML_RESPONSE = Response(content="<Response/>", media_type="text/xml")
+
+
+def _twilio_webhook_url(request: Request) -> str:
+    """The exact URL Twilio's signature was computed over.
+
+    Twilio signs the full URL (scheme + host + path + query) it actually
+    called. Behind a reverse proxy/tunnel, what this app sees as
+    ``request.url`` can differ from that (stripped/added port, http vs.
+    https) — this repo has no live deployment to observe that against (see
+    README's Deployment policy), so ``PUBLIC_BASE_URL`` is an escape hatch
+    to override the scheme+host if a real deployment ever needs it. Left
+    unset, this just uses the request as FastAPI/uvicorn sees it, which is
+    the correct, and only testable, behavior for this demo's local/no-proxy
+    setup.
+    """
+    base_override = os.environ.get("PUBLIC_BASE_URL")
+    if not base_override:
+        return str(request.url)
+    path_and_query = request.url.path
+    if request.url.query:
+        path_and_query += f"?{request.url.query}"
+    return base_override.rstrip("/") + path_and_query
+
+
+@app.post("/webhook/twilio-sms")
+async def twilio_sms_webhook(request: Request, db: Session = Depends(get_db)) -> Response:
+    """Inbound SMS webhook (RR-8): Twilio calls this when a lead replies to
+    the outbound follow-up text.
+
+    Verifies ``X-Twilio-Signature`` per Twilio's documented HMAC-SHA1 scheme
+    (``app/twilio_signature.py`` — a different mechanism from Retell's own
+    ``X-Retell-Signature``), rejecting an invalid/missing signature with a
+    bare 401. On a valid signature, delegates to ``app.sms_inbound.
+    handle_inbound_sms`` for the (deliberately minimal) lookup/log/
+    confirm-reply logic, then always returns an empty TwiML ``<Response/>``
+    — Twilio's documented way to accept a message with no automated reply.
+
+    Twilio's inbound-message payload is form-encoded
+    (``application/x-www-form-urlencoded``), not JSON — confirmed live
+    against Twilio's docs this session, not assumed.
+    """
+    form = await request.form()
+    params = {key: str(value) for key, value in form.items()}
+
+    auth_token = os.environ.get("TWILIO_AUTH_TOKEN")
+    signature = request.headers.get("X-Twilio-Signature")
+    url = _twilio_webhook_url(request)
+
+    if not verify_twilio_signature(url, params, signature, auth_token):
+        logger.warning("Rejected Twilio SMS webhook with invalid or missing signature")
+        return Response(status_code=401)
+
+    handle_inbound_sms(db, params)
+    return _EMPTY_TWIML_RESPONSE

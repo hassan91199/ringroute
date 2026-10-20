@@ -69,6 +69,15 @@ def to_utc_naive(dt_aware: datetime) -> datetime:
     return dt_aware.astimezone(UTC).replace(tzinfo=None)
 
 
+def from_utc_naive(dt_naive: datetime) -> datetime:
+    """Inverse of ``to_utc_naive``: interpret a naive datetime read back out of
+    ``appointments.start_time``/``end_time`` as UTC, and convert it to an
+    aware datetime in ``BUSINESS_TIMEZONE`` — used by RR-8's SMS confirmation
+    copy to show the caller their appointment time in local business hours
+    rather than a bare UTC timestamp."""
+    return dt_naive.replace(tzinfo=UTC).astimezone(BUSINESS_TIMEZONE)
+
+
 def parse_local_datetime(value: str) -> datetime:
     """Parse an ISO-8601 datetime string from a tool-call arg into an aware
     datetime in ``BUSINESS_TIMEZONE``. A naive string (no UTC offset) is

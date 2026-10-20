@@ -13,6 +13,10 @@ Three core tables:
   unique constraint, so inserting the same event twice raises an integrity
   error at the database level — callers use that to detect "already
   processed this event" instead of relying on application logic alone.
+- ``sms_messages`` (RR-8): a log of every outbound/inbound SMS, one row per
+  message (a lead can have many). Deliberately a separate table rather than
+  columns on ``leads``/``calls`` — see ``app/sms_outbound.py``/
+  ``app/sms_inbound.py`` for how it's written.
 """
 
 from sqlalchemy import (
@@ -96,6 +100,11 @@ class Appointment(Base):
     lead_id = Column(Integer, ForeignKey("leads.id"), nullable=False)
     start_time = Column(DateTime, nullable=False)
     end_time = Column(DateTime, nullable=False)
+    # "booked" (default, set by /tools/book-slot) -> "confirmed" (RR-8: set
+    # by app/sms_inbound.py when the lead texts back a yes/confirm reply).
+    # No new column needed for this — status was already a free-form string
+    # with one existing value, so "confirmed" is just a second value on the
+    # same field rather than a parallel boolean.
     status = Column(String, nullable=False, default="booked", server_default="booked")
     created_at = Column(DateTime, nullable=False, server_default=func.now())
     updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
@@ -119,3 +128,37 @@ class ActionLog(Base):
     external_event_id = Column(String, nullable=False)
     call_id = Column(Integer, ForeignKey("calls.id"), nullable=True)
     processed_at = Column(DateTime, nullable=False, server_default=func.now())
+
+
+class SmsMessage(Base):
+    """One row per SMS sent or received (RR-8): a log, not a single current
+    "state" field on ``Lead``/``Call`` — a lead can have many messages across
+    the follow-up flow (outbound confirmation/booking link, inbound replies),
+    and squeezing that onto the parent rows would mean either losing history
+    (overwrite in place) or awkward repeated columns. A new table is the
+    standard move here, not a design choice this task leaves open.
+
+    ``lead_id``/``call_id`` are both nullable: an inbound reply is looked up
+    by phone number (``app/sms_inbound.py``) and may arrive with no matching
+    ``Lead`` (e.g. a wrong number, or a reply to a message sent long before
+    this table existed) — it's still logged, just with both FKs null, rather
+    than dropped.
+    """
+
+    __tablename__ = "sms_messages"
+
+    id = Column(Integer, primary_key=True)
+    direction = Column(String, nullable=False)  # "outbound" | "inbound"
+    lead_id = Column(Integer, ForeignKey("leads.id"), nullable=True)
+    call_id = Column(Integer, ForeignKey("calls.id"), nullable=True)
+    from_number = Column(String, nullable=False)
+    to_number = Column(String, nullable=False)
+    body = Column(Text, nullable=False)
+    # Twilio's own message id (``MessageSid`` inbound, ``sid`` on the
+    # send-API response). Nullable + unique: nullable because an outbound
+    # send that fails before Twilio ever returns a sid still gets logged
+    # (sid left null) rather than silently dropped; unique (Postgres allows
+    # any number of NULLs under a unique constraint) so a retried inbound
+    # webhook delivery for the same Twilio message can't be logged twice.
+    twilio_message_sid = Column(String, nullable=True, unique=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())

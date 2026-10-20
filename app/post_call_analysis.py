@@ -81,6 +81,20 @@ or the rendered summary text) and, right after committing it, calls
 ``app.hubspot_sync.sync_lead_to_hubspot`` with the same ``CallAnalysis``
 object. See that module's docstring for the qualification gate, the two
 idempotency layers, and what gets pushed to HubSpot and how.
+
+## RR-8: SMS follow-up chained onto the end of this run too, independently
+
+Right after the HubSpot sync attempt (success or failure), ``run_call_
+analysis`` also calls ``app.sms_outbound.send_sms_for_call`` with the same
+``CallAnalysis`` object, in its own ``try/except`` — not nested inside the
+HubSpot ``try/except``, and not gated on HubSpot sync having succeeded.
+HubSpot and Twilio are separate integrations with separate failure domains
+(a bad/missing ``HUBSPOT_ACCESS_TOKEN`` has no bearing on whether Twilio can
+send a text, and vice versa); making one depend on the other's outcome
+would be an arbitrary coupling this task doesn't ask for and the existing
+"chain an independent side-effect off this run" precedent (HubSpot sync
+itself) argues against. See ``app.sms_outbound``'s docstring for the
+qualification/phone gates, message composition, and idempotency.
 """
 
 from __future__ import annotations
@@ -326,9 +340,11 @@ def run_call_analysis(
     client=None,
     session_factory=None,
     hubspot_client=None,
+    sms_client=None,
 ) -> None:
     """Background-task entry point: analyze one call, persist the result, and
-    (RR-7) chain the HubSpot sync onto the end of the same run.
+    (RR-7/RR-8) chain the HubSpot sync and SMS follow-up onto the end of the
+    same run, independently of each other.
 
     Opens its own DB session rather than reusing the webhook request's
     (which FastAPI tears down once the request-handling path operation
@@ -338,13 +354,15 @@ def run_call_analysis(
     Never raises: a failure here (LLM error, malformed response, DB error)
     is logged and swallowed so it can't crash the background-task runner —
     see the module docstring's "Sync vs. background" section for the
-    resulting retry tradeoff. The HubSpot sync (``app.hubspot_sync``) is
-    called directly from here, after ``summary``/``qualification_score``/
-    ``is_qualified_lead`` are committed — see that module's docstring for
-    why this is the trigger point and how the qualification gate and
-    idempotency work. It's imported locally (not at module level) to avoid
-    a circular import: ``app.hubspot_sync`` imports ``CallAnalysis`` from
-    this module.
+    resulting retry tradeoff. The HubSpot sync (``app.hubspot_sync``) and
+    SMS follow-up (``app.sms_outbound``) are each called directly from here,
+    after ``summary``/``qualification_score``/``is_qualified_lead`` are
+    committed — in their own separate ``try/except`` blocks, so a failure in
+    one (or HubSpot simply not being configured) can never prevent the
+    other from running. See each module's docstring for why this is the
+    trigger point and how its qualification gate and idempotency work. Both
+    are imported locally (not at module level) to avoid a circular import:
+    both import ``CallAnalysis`` from this module.
     """
     session_factory = session_factory or SessionLocal
     db = session_factory()
@@ -376,5 +394,17 @@ def run_call_analysis(
             # (e.g. a DB error), consistent with this function's "never
             # raises" contract.
             logger.exception("HubSpot sync raised unexpectedly for call_id=%s", call_id)
+
+        from app.sms_outbound import send_sms_for_call
+
+        try:
+            # Deliberately a separate try/except from the HubSpot one above,
+            # not an else/finally hanging off it — this must run whether or
+            # not HubSpot sync succeeded (see this function's docstring and
+            # app.sms_outbound's module docstring for why they're
+            # independent failure domains).
+            send_sms_for_call(db, call_row, analysis, client=sms_client)
+        except Exception:
+            logger.exception("SMS follow-up raised unexpectedly for call_id=%s", call_id)
     finally:
         db.close()

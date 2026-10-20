@@ -90,8 +90,40 @@ Done so far:
   from running twice, and HubSpot's upsert-by-email-or-phone stops a
   returning lead's *different* call from creating a duplicate contact. On
   success, sets `Lead.hubspot_contact_id`/`crm_synced`/`crm_synced_at`.
+- Two-way Twilio SMS follow-up (`app/twilio_client.py`, `app/sms_outbound.py`,
+  `app/sms_inbound.py`, `app/twilio_signature.py`): chained onto the end of
+  the same RR-6 analysis run as the HubSpot sync, but independently of it —
+  a HubSpot failure/misconfiguration never blocks the SMS send and vice
+  versa. Sends to `Lead.phone` only for a qualified call with a phone on
+  file: a confirmation naming the actual booked time (looked up from the
+  `Appointment` row by `call_id`) if one was booked on the call, otherwise a
+  message pointing at the booking-link placeholder below. Idempotent via
+  the same `action_log`-row-before-the-call pattern as RR-7
+  (`sms_outbound:{call_id}`). A new `sms_messages` table (Alembic migration)
+  logs every outbound/inbound message — a log, not columns on `leads`/
+  `calls`, since a lead can have many messages. Inbound replies arrive at
+  `/webhook/twilio-sms`, verified against Twilio's real `X-Twilio-Signature`
+  HMAC-SHA1 scheme (a different mechanism from Retell's own
+  `X-Retell-Signature`); on a valid signature, the message is looked up
+  against `leads.phone` and logged, and — the entire scope of "reply
+  handling" here — a yes/confirm-looking reply (exact, case-insensitive
+  match against a short fixed word list, not an LLM call) marks a matching
+  `booked` `Appointment` as `confirmed` (reusing `Appointment.status`, no
+  new column needed). Everything else is logged with no further action.
+  This is a deliberately minimal, explicitly scoped-down reply handler, not
+  a conversational SMS bot — see `app/sms_inbound.py`'s docstring.
+
+  **The booking link is a known, documented placeholder, not a working
+  URL.** There is no real booking page built yet (that's RR-10, not started)
+  and this project never deploys live (see Deployment policy above) — so a
+  genuinely working link can't exist right now. Rather than fabricate one
+  that looks real, the base URL is fully configurable via
+  `BOOKING_LINK_BASE_URL` (see `.env.example`) with a `?lead_id=<id>` query
+  param appended, and is called out here explicitly rather than shipped
+  silently: **any link in a RingRoute demo SMS does not currently resolve to
+  a real page.**
 
 Still open, matching the five-step architecture above:
 
-- Twilio SMS follow-up.
-- The Next.js dashboard.
+- The Next.js dashboard (RR-10) — including the booking page the SMS link
+  above is a placeholder for.

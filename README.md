@@ -123,6 +123,29 @@ Done so far:
   silently: **any link in a RingRoute demo SMS does not currently resolve to
   a real page.**
 
+- Human handoff / escalation (RR-9): a fourth mid-call tool,
+  `app/retell_tools.py`'s `/tools/escalate`, wired into the Retell flow as a
+  **global node** (`retell/conversation_flow.json`'s `node-escalate`,
+  reachable from any point in the script, not one fixed edge — see
+  `retell/agent_config.md`) so the agent can hand off to a human the moment
+  it genuinely can't help: outside the qualification/booking flow's scope,
+  an upset caller, an explicit request for a human, or an ambiguous
+  request. Records `calls.escalated`/`calls.escalation_reason` (new
+  columns) against the in-progress call and, synchronously (not via the
+  later post-call analysis background task), sends a heads-up SMS to a
+  configurable `OWNER_PHONE_NUMBER` — reusing the existing
+  `app/twilio_client.py`, not a second SMS integration. Idempotent the same
+  way as every other tool/webhook endpoint here: one owner alert per call,
+  via `action_log`.
+- A reliability audit of the full pipeline (RR-9 part 2):
+  retry/failed-webhook handling and idempotency were re-checked end to end
+  (not just per-integration, which RR-6/7/8 already covered on their own),
+  turning up and fixing two real bugs — see **`docs/reliability.md`** for
+  the full writeup, what's covered, what isn't, and the two fixes (an
+  inbound-SMS webhook that was swallowing unexpected errors into a false
+  200, and an unexpected HubSpot-sync failure that could silently poison
+  the shared DB session the independent SMS send also used).
+
 Still open, matching the five-step architecture above:
 
 - The Next.js dashboard (RR-10) — including the booking page the SMS link

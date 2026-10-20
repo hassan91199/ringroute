@@ -225,8 +225,14 @@ async def twilio_sms_webhook(request: Request, db: Session = Depends(get_db)) ->
     ``X-Retell-Signature``), rejecting an invalid/missing signature with a
     bare 401. On a valid signature, delegates to ``app.sms_inbound.
     handle_inbound_sms`` for the (deliberately minimal) lookup/log/
-    confirm-reply logic, then always returns an empty TwiML ``<Response/>``
+    confirm-reply logic. On success, returns an empty TwiML ``<Response/>``
     — Twilio's documented way to accept a message with no automated reply.
+    An unexpected error out of ``handle_inbound_sms`` (e.g. a DB error) is
+    *not* caught here: it propagates into FastAPI's default 500 response, so
+    Twilio sees a real failure and can retry, rather than this route
+    reporting success for a delivery that was never actually processed
+    (RR-9 reliability-audit fix — see ``app.sms_inbound``'s module
+    docstring).
 
     Twilio's inbound-message payload is form-encoded
     (``application/x-www-form-urlencoded``), not JSON — confirmed live

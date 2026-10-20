@@ -363,6 +363,27 @@ def run_call_analysis(
     trigger point and how its qualification gate and idempotency work. Both
     are imported locally (not at module level) to avoid a circular import:
     both import ``CallAnalysis`` from this module.
+
+    RR-9 reliability-audit fix — ``db.rollback()`` after each of this
+    function's own ``except`` blocks: ``sync_lead_to_hubspot`` and
+    ``send_sms_for_call`` both run against this *same* shared ``db``
+    session (opened once, above). If one of them hits an unexpected error
+    partway through its own ``db.commit()`` (not the ``IntegrityError`` each
+    already catches internally for its own idempotency check, but something
+    else — a dropped connection, a constraint violation neither module
+    anticipated), SQLAlchemy leaves that session's transaction in a failed
+    state that raises ``PendingRollbackError`` on every subsequent use until
+    something calls ``.rollback()`` on it. Without that call here, an
+    unexpected HubSpot-sync failure wouldn't just skip HubSpot (the
+    documented, intended behavior) — it would silently take the *SMS* send
+    down with it too, on the very first thing ``send_sms_for_call`` does
+    (``db.query(Lead)...``), which is exactly the "one failure silently
+    takes down an unrelated one" bug this task's pipeline audit asked to
+    rule out. The two integrations' own internal ``try/except`` blocks
+    (``IntegrityError`` for their own action_log dedupe, ``HubSpotError``/
+    ``TwilioError`` for the external call itself) are unaffected by this —
+    this is only a last-resort recovery for the *session*, for an error
+    neither of those already handles.
     """
     session_factory = session_factory or SessionLocal
     db = session_factory()
@@ -378,11 +399,22 @@ def run_call_analysis(
             logger.exception("Post-call LLM analysis failed for call_id=%s", call_id)
             return
 
-        call_row.summary = analysis.render_summary_text()
-        call_row.qualification_score = analysis.qualification_score
-        call_row.is_qualified_lead = analysis.is_qualified_lead
-        db.add(call_row)
-        db.commit()
+        try:
+            call_row.summary = analysis.render_summary_text()
+            call_row.qualification_score = analysis.qualification_score
+            call_row.is_qualified_lead = analysis.is_qualified_lead
+            db.add(call_row)
+            db.commit()
+        except Exception:
+            # Matches this function's own "never raises... DB error...
+            # logged and swallowed" contract above, which previously wasn't
+            # actually true for this specific commit (nothing caught it) —
+            # part of the same RR-9 audit fix as the rollback calls below.
+            # The HubSpot/SMS chain below still gets a shot: both gate on
+            # the in-memory `analysis` object, not a re-read of call_row's
+            # just-failed columns, so they're unaffected by this failing.
+            logger.exception("Failed to persist analysis result for call_id=%s", call_id)
+            db.rollback()
 
         from app.hubspot_sync import sync_lead_to_hubspot
 
@@ -392,8 +424,12 @@ def run_call_analysis(
             # sync_lead_to_hubspot already catches HubSpotError internally;
             # this is a last-resort guard against anything else unexpected
             # (e.g. a DB error), consistent with this function's "never
-            # raises" contract.
+            # raises" contract. The rollback is load-bearing, not cosmetic
+            # — see this function's docstring's "RR-9 reliability-audit fix"
+            # paragraph: without it, the shared session is left unusable and
+            # silently takes the independent SMS attempt below down with it.
             logger.exception("HubSpot sync raised unexpectedly for call_id=%s", call_id)
+            db.rollback()
 
         from app.sms_outbound import send_sms_for_call
 
@@ -406,5 +442,6 @@ def run_call_analysis(
             send_sms_for_call(db, call_row, analysis, client=sms_client)
         except Exception:
             logger.exception("SMS follow-up raised unexpectedly for call_id=%s", call_id)
+            db.rollback()
     finally:
         db.close()

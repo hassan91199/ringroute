@@ -28,6 +28,33 @@ per standard compliance practice regardless, see
 oversight: building a free-form SMS conversation handler would be a much
 larger task than "send a follow-up and handle a yes/no reply."
 
+## RR-9 reliability-audit fix: let an unexpected error raise, don't swallow it into a 200
+
+Earlier, this function wrapped its entire body in a blanket
+``except Exception: logger.exception(...); db.rollback()`` and never
+re-raised — on the reasoning that a bug here shouldn't become a 500 that
+just makes Twilio retry into the same bug again. In practice this was too
+broad: it also swallowed a **transient** failure (a dropped DB connection,
+a momentary deadlock) exactly the kind of thing a sender's retry *should*
+recover from — and ``app/main.py``'s webhook route always returned the
+empty-TwiML 200 regardless, so Twilio was told "delivered and handled" even
+when nothing downstream of the signature check actually ran. That's the
+"catches too broad an exception and still returns success" failure mode
+RR-9's pipeline audit looked for, and this was it.
+
+Now: the two genuinely-expected "nothing more to do" outcomes (no matching
+lead, a reply that isn't a recognized confirm word, no unconfirmed booked
+appointment to confirm) are still plain early returns, not exceptions — the
+same no-op-and-log behavior as before. Anything else (a real, unexpected DB
+error) is left to propagate out of this function, through the webhook route
+in ``app/main.py``, and into FastAPI's default 500 response — the same
+"let the sender decide whether to retry" contract every other webhook/tool
+endpoint in this repo already follows (``/webhook/retell``, every
+``/tools/*`` endpoint). The one dedupe guard above (the ``action_log``
+insert keyed by ``MessageSid``) still runs first and is unaffected, so a
+genuine retry after a transient failure is caught correctly: it wasn't
+recorded as processed, so it's retried, not silently dropped forever.
+
 ## Idempotency
 
 Same ``action_log`` pattern as every other external event in this repo: a
@@ -67,10 +94,12 @@ def handle_inbound_sms(db: Session, params: dict[str, str]) -> None:
 
     ``params`` is the full parsed form body Twilio posted (``From``, ``To``,
     ``Body``, ``MessageSid``, etc. — see ``app/twilio_signature.py``'s
-    docstring for the payload shape this was confirmed against). Never
-    raises outward: called directly from the webhook route, and a bug here
-    shouldn't turn into a 500 back to Twilio (which would just trigger
-    Twilio's own retry, likely hitting the same bug again).
+    docstring for the payload shape this was confirmed against). The
+    expected "nothing to do" outcomes return normally and are logged, not
+    raised. An unexpected error (e.g. a DB error) is left to propagate to
+    the caller (``app/main.py``'s webhook route) rather than being caught
+    and swallowed here — see this module's docstring ("RR-9
+    reliability-audit fix") for why.
     """
     from_number = params.get("From")
     to_number = params.get("To")
@@ -94,50 +123,46 @@ def handle_inbound_sms(db: Session, params: dict[str, str]) -> None:
             logger.info("Duplicate inbound SMS webhook for MessageSid=%s; not reprocessing", message_sid)
             return
 
-    try:
-        lead = (
-            db.query(Lead)
-            .filter(Lead.phone == from_number)
-            .order_by(Lead.created_at.desc())
-            .first()
+    lead = (
+        db.query(Lead)
+        .filter(Lead.phone == from_number)
+        .order_by(Lead.created_at.desc())
+        .first()
+    )
+
+    sms_message = SmsMessage(
+        direction="inbound",
+        lead_id=lead.id if lead else None,
+        call_id=lead.call_id if lead else None,
+        from_number=from_number,
+        to_number=to_number,
+        body=body,
+        twilio_message_sid=message_sid,
+    )
+    db.add(sms_message)
+    db.commit()
+
+    if lead is None:
+        logger.info("Inbound SMS from unrecognized number %s; logged with no lead match", from_number)
+        return
+
+    if not _looks_like_confirmation(body):
+        logger.info("Inbound SMS from lead_id=%s logged; not a recognized confirm reply", lead.id)
+        return
+
+    appointment = (
+        db.query(Appointment)
+        .filter(Appointment.lead_id == lead.id, Appointment.status == "booked")
+        .order_by(Appointment.start_time.desc())
+        .first()
+    )
+    if appointment is None:
+        logger.info(
+            "Inbound confirm reply from lead_id=%s but no unconfirmed booked appointment found; no-op", lead.id
         )
+        return
 
-        sms_message = SmsMessage(
-            direction="inbound",
-            lead_id=lead.id if lead else None,
-            call_id=lead.call_id if lead else None,
-            from_number=from_number,
-            to_number=to_number,
-            body=body,
-            twilio_message_sid=message_sid,
-        )
-        db.add(sms_message)
-        db.commit()
-
-        if lead is None:
-            logger.info("Inbound SMS from unrecognized number %s; logged with no lead match", from_number)
-            return
-
-        if not _looks_like_confirmation(body):
-            logger.info("Inbound SMS from lead_id=%s logged; not a recognized confirm reply", lead.id)
-            return
-
-        appointment = (
-            db.query(Appointment)
-            .filter(Appointment.lead_id == lead.id, Appointment.status == "booked")
-            .order_by(Appointment.start_time.desc())
-            .first()
-        )
-        if appointment is None:
-            logger.info(
-                "Inbound confirm reply from lead_id=%s but no unconfirmed booked appointment found; no-op", lead.id
-            )
-            return
-
-        appointment.status = "confirmed"
-        db.add(appointment)
-        db.commit()
-        logger.info("Appointment %s confirmed via inbound SMS reply from lead_id=%s", appointment.id, lead.id)
-    except Exception:
-        logger.exception("Unhandled error processing inbound SMS (MessageSid=%s)", message_sid)
-        db.rollback()
+    appointment.status = "confirmed"
+    db.add(appointment)
+    db.commit()
+    logger.info("Appointment %s confirmed via inbound SMS reply from lead_id=%s", appointment.id, lead.id)

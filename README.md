@@ -8,6 +8,43 @@ Full product brief: ClickUp task
 [z8tj1hb41t](https://app.clickup.com/t/z8tj1hb41t) — "Portfolio demo: AI voice agent
 for inbound/outbound calls".
 
+## Architecture diagram
+
+```mermaid
+sequenceDiagram
+    participant Caller
+    participant Retell as Retell AI (voice agent)
+    participant API as FastAPI backend
+    participant DB as Postgres
+    participant Claude as Claude (post-call analysis)
+    participant HubSpot
+    participant Twilio
+    participant Dashboard as Next.js dashboard
+
+    Caller->>Retell: Inbound call
+    Retell->>API: POST /webhook/retell (call_started)
+    Retell->>API: POST /tools/check-availability (mid-call)
+    API->>DB: read business-hours + appointments
+    Retell->>API: POST /tools/upsert-lead (mid-call)
+    API->>DB: write Lead
+    Retell->>API: POST /tools/book-slot (mid-call)
+    API->>DB: write Appointment
+    Note over Retell,API: POST /tools/escalate instead,<br/>any time the agent can't help
+    Retell->>API: POST /webhook/retell (call_ended, transcript)
+    API->>DB: write Call.transcript, status
+    API-->>Claude: analyze transcript (background task)
+    Claude-->>API: structured summary + qualification score
+    API->>DB: write summary/score/is_qualified_lead
+    API->>HubSpot: upsert contact + note (if qualified)
+    API->>Twilio: send follow-up SMS (if qualified)
+    Twilio-->>Caller: SMS (booking link or confirmation)
+    Caller-->>Twilio: SMS reply (e.g. "YES")
+    Twilio->>API: POST /webhook/twilio-sms
+    API->>DB: log message, confirm appointment
+    Dashboard->>API: GET /api/calls, GET /api/calls/{id}
+    API-->>Dashboard: call list + detail (read-only)
+```
+
 ## Target architecture
 
 The system this repo is building toward works in five steps:
@@ -165,3 +202,56 @@ Still open, matching the five-step architecture above:
 - The booking page the SMS follow-up link is a placeholder for (RR-10 was
   scoped to the calls dashboard only; the booking page itself is a
   separate, not-yet-started task).
+
+## Demo recording (RR-11) — not yet done, requires live accounts
+
+Everything above is built and independently verified against stubbed/fake
+external services (no real Retell/HubSpot/Twilio account was ever used —
+see each task's ClickUp comments in
+[proj-ringroute](https://app.clickup.com/t/z8tj1hb41t) for exactly how each
+piece was tested without one). Placing one real test call and recording it
+is a different kind of step: it needs real, live accounts and a human
+actually making a phone call, which per `strategies/demo_deployment_strategy.md`
+and `AGENTS.md`'s "Decisions already made" is deliberately **not** something
+an agent sets up or runs on its own initiative. This section is prep work —
+a checklist — not a substitute for actually doing it.
+
+**What has to happen, in order, once this is picked up:**
+
+1. **Stand up temporary infra** so Retell/Twilio can reach this app's
+   webhooks — either a short-lived tunnel (ngrok or similar) for a quick
+   recording session, or the standard AWS/Terraform bring-up/tear-down
+   pattern from `strategies/demo_deployment_strategy.md` if a more durable
+   demo environment is wanted. Either way: bring it up only for the
+   recording session, tear it back down after — nothing from this repo
+   stays live (see Deployment policy above).
+2. **Real accounts needed**: a Retell AI account with a provisioned phone
+   number and the agent config from `retell/agent_config.json`/
+   `conversation_flow.json` actually created via Retell's API or dashboard;
+   a Twilio account with a real number (`TWILIO_ACCOUNT_SID`/
+   `TWILIO_AUTH_TOKEN`/`TWILIO_FROM_NUMBER`); a HubSpot account (free dev
+   tier is fine) with a private app token
+   (`HUBSPOT_ACCESS_TOKEN`); an `ANTHROPIC_API_KEY` with real quota.
+3. **Place one real inbound call** to the Retell number, playing a realistic
+   caller (e.g. the same "leaking water heater" scenario already used in
+   `scripts/seed_demo_data.py`, so the recording matches what's already
+   documented elsewhere) through to a booked appointment.
+4. **Screen-record 60-90 seconds** showing, in order: the call happening
+   (Retell dashboard or just audio), the mid-call tools firing (Retell's
+   call log showing the tool calls), then — after the call ends — the
+   HubSpot contact/note appearing and the confirmation SMS arriving on a
+   real phone. The `dashboard/` app (already built, RR-10) is a good way to
+   show the call's structured summary/score right after it lands.
+5. **Capture the brief's measurable-outcome numbers** from that one real
+   call: time from call start to qualification (transcript timestamp of the
+   agent confirming details → `call_ended`), time to CRM (call end →
+   `Lead.crm_synced_at`), time to SMS (call end → the `sms_messages` row's
+   `created_at`), and % completed without a human handoff (trivially 100%
+   or 0% from a single test call — worth re-stating that this is one data
+   point, not a real completion rate, if this README is ever read by a
+   prospective client).
+6. **Add the Loom link and the numbers from step 5 here**, and tear the
+   temporary infra back down.
+
+Loom link: _not recorded yet_.
+Measurable outcomes: _not captured yet — pending step 5 above_.

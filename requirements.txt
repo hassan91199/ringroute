@@ -6,3 +6,4 @@ redis==5.0.8
 python-dotenv==1.0.1
 alembic==1.13.3
 anthropic==1.17.0
+httpx==0.28.1

@@ -72,6 +72,15 @@ tool call is a hard 400 on Claude Opus 5.5 and current-generation Sonnet
 "forced" half of the guarantee instead comes from the system prompt's
 explicit instruction to always call the tool, with ``strict`` guaranteeing
 *that* call's shape once made.
+
+## RR-7: HubSpot sync chained onto the end of this run
+
+``run_call_analysis`` also persists the new ``calls.is_qualified_lead``
+column (Claude's own boolean, not re-derived from ``qualification_score``
+or the rendered summary text) and, right after committing it, calls
+``app.hubspot_sync.sync_lead_to_hubspot`` with the same ``CallAnalysis``
+object. See that module's docstring for the qualification gate, the two
+idempotency layers, and what gets pushed to HubSpot and how.
 """
 
 from __future__ import annotations
@@ -310,8 +319,16 @@ def analyze_transcript(transcript: str, *, client=None) -> CallAnalysis:
     return CallAnalysis.from_tool_input(tool_input)
 
 
-def run_call_analysis(call_id: int, transcript: str, *, client=None, session_factory=None) -> None:
-    """Background-task entry point: analyze one call and persist the result.
+def run_call_analysis(
+    call_id: int,
+    transcript: str,
+    *,
+    client=None,
+    session_factory=None,
+    hubspot_client=None,
+) -> None:
+    """Background-task entry point: analyze one call, persist the result, and
+    (RR-7) chain the HubSpot sync onto the end of the same run.
 
     Opens its own DB session rather than reusing the webhook request's
     (which FastAPI tears down once the request-handling path operation
@@ -321,7 +338,13 @@ def run_call_analysis(call_id: int, transcript: str, *, client=None, session_fac
     Never raises: a failure here (LLM error, malformed response, DB error)
     is logged and swallowed so it can't crash the background-task runner —
     see the module docstring's "Sync vs. background" section for the
-    resulting retry tradeoff.
+    resulting retry tradeoff. The HubSpot sync (``app.hubspot_sync``) is
+    called directly from here, after ``summary``/``qualification_score``/
+    ``is_qualified_lead`` are committed — see that module's docstring for
+    why this is the trigger point and how the qualification gate and
+    idempotency work. It's imported locally (not at module level) to avoid
+    a circular import: ``app.hubspot_sync`` imports ``CallAnalysis`` from
+    this module.
     """
     session_factory = session_factory or SessionLocal
     db = session_factory()
@@ -339,7 +362,19 @@ def run_call_analysis(call_id: int, transcript: str, *, client=None, session_fac
 
         call_row.summary = analysis.render_summary_text()
         call_row.qualification_score = analysis.qualification_score
+        call_row.is_qualified_lead = analysis.is_qualified_lead
         db.add(call_row)
         db.commit()
+
+        from app.hubspot_sync import sync_lead_to_hubspot
+
+        try:
+            sync_lead_to_hubspot(db, call_row, analysis, client=hubspot_client)
+        except Exception:
+            # sync_lead_to_hubspot already catches HubSpotError internally;
+            # this is a last-resort guard against anything else unexpected
+            # (e.g. a DB error), consistent with this function's "never
+            # raises" contract.
+            logger.exception("HubSpot sync raised unexpectedly for call_id=%s", call_id)
     finally:
         db.close()

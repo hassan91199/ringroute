@@ -77,9 +77,21 @@ Done so far:
   so a replayed webhook never re-runs (and re-bills) the LLM call. Replaces
   the earlier placeholder that just mirrored Retell's own generic
   `call_analysis.call_successful` boolean.
+- CRM sync to HubSpot (`app/hubspot_sync.py`, `app/hubspot_client.py`):
+  chained directly onto the end of the RR-6 analysis run, so it fires as
+  soon as both the `Lead` row and the analysis result exist together. Gated
+  on a new, queryable `calls.is_qualified_lead` column (persisted straight
+  from Claude's own structured judgment, not re-derived from
+  `qualification_score` or parsed back out of `calls.summary`) — only
+  qualified leads get pushed. Upserts a HubSpot contact by email (falling
+  back to phone) via HubSpot's own `batch/upsert` endpoint, then attaches
+  the call summary/service/urgency as a Note engagement. Idempotent two
+  ways: an `action_log` row keyed by call id stops the same call's sync
+  from running twice, and HubSpot's upsert-by-email-or-phone stops a
+  returning lead's *different* call from creating a duplicate contact. On
+  success, sets `Lead.hubspot_contact_id`/`crm_synced`/`crm_synced_at`.
 
 Still open, matching the five-step architecture above:
 
-- CRM sync to HubSpot.
 - Twilio SMS follow-up.
 - The Next.js dashboard.

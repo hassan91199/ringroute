@@ -1,11 +1,13 @@
-# Retell agent config — inbound qualification + booking flow (RR-4 / RR-5)
+# Retell agent config — inbound qualification + booking flow (RR-4 / RR-5 / RR-9)
 
 This is the scripted inbound flow for RingRoute's receptionist agent: a
 generic service business (contractor, clinic, salon, etc.). RR-4 built the
-greet → qualify → collect structure with no tool calls at all. RR-5 (this
-update) adds three mid-call tools — availability check, lead upsert, and
-slot booking — as `function` nodes wired into that same structure; the
-greet/qualify/collect nodes from RR-4 are otherwise untouched.
+greet → qualify → collect structure with no tool calls at all. RR-5 added
+three mid-call tools — availability check, lead upsert, and slot booking —
+as `function` nodes wired into that same structure. RR-9 (this update) adds
+a fourth tool — `escalate_to_human` — as a **global** `function` node
+reachable from any point in the flow, not wired into one specific edge; the
+greet/qualify/collect/booking nodes from RR-4/RR-5 are otherwise untouched.
 
 ## Files in this directory
 
@@ -83,9 +85,9 @@ unless a tool call actually said so on *this* call, never quote a price, and
 only call `book_slot` after `check_availability` confirmed the exact slot
 and the caller agreed to it.
 
-## Mid-call tool calling (RR-5)
+## Mid-call tool calling (RR-5 / RR-9)
 
-Three tools, defined once in the flow's top-level `tools` array and each
+Four tools, defined once in the flow's top-level `tools` array and each
 referenced by one `function` node via `tool_id` + `tool_type: "shared"`:
 
 | Tool (`tools[].name`) | Node | Endpoint |
@@ -93,10 +95,110 @@ referenced by one `function` node via `tool_id` + `tool_type: "shared"`:
 | `check_availability` | `node-check-availability` | `POST /tools/check-availability` |
 | `upsert_lead` | `node-upsert-lead` | `POST /tools/upsert-lead` |
 | `book_slot` | `node-book-slot` | `POST /tools/book-slot` |
+| `escalate_to_human` | `node-escalate` (global node) | `POST /tools/escalate` |
 
-All three `url`s are the same `REPLACE_WITH_DEPLOYED_HOST` placeholder used
+All four `url`s are the same `REPLACE_WITH_DEPLOYED_HOST` placeholder used
 elsewhere in this repo for "not deployed in this task" — see the
 Deployment policy in the top-level README.
+
+## Human handoff / escalation (RR-9)
+
+Requirement #4 of the original brief ("the agent escalates to a human
+whenever it's unsure") needed to happen live, during the call — not only
+discovered afterward by reading a transcript — so this is a **mid-call
+tool**, following the exact same pattern as the other three: same file
+(`app/retell_tools.py`), same `X-Retell-Signature` verification seam
+(`app/retell_webhook.py`'s `verify_signature`), same
+request/body/response contract documented above.
+
+### Why a global node, not one more wired-in edge
+
+The other three tools are each reachable from exactly one place in the
+script (e.g. `book_slot` only after `node-confirm-booking`), because they
+only make sense at that specific point. Escalation is different: the agent
+needs to be able to reach for it from *any* node — an upset caller, an
+explicit "let me talk to a person," or an ambiguous request can happen
+during the greeting, mid-qualification, or mid-booking, not at one fixed
+point in the script. Retell's conversation-flow builder has an explicit
+feature for exactly this, confirmed live against
+<https://docs.retellai.com/build/conversation-flow/global-node> and the
+JSON schema at
+<https://docs.retellai.com/api-references/create-conversation-flow>:
+
+- Any node (including a `function` node) can carry a `global_node_setting`
+  object, which the docs describe as reachable "from anywhere in the
+  conversation flow" without needing to be wired into the rest of the
+  graph via edges.
+- `global_node_setting.condition` (required) is a plain-language (or
+  `PromptCondition`/`EquationCondition`/`EquationPromptCondition`) trigger —
+  here, "the caller is upset or frustrated, explicitly asks to speak to a
+  person/human/manager, or has a request that doesn't fit any step of this
+  scripted flow... not a normal clarifying question the current step can
+  already handle" — worded narrowly on purpose, since the global-node docs
+  warn each one adds a transition option the model must weigh at every
+  turn, so a loose condition risks false-triggering out of an otherwise
+  fine in-script question.
+- `global_node_setting.cool_down` (here: `3`) is the documented
+  "won't be triggered again within the next N node transitions" guard
+  against the same phrasing re-triggering the node repeatedly — not needed
+  here beyond that one safety margin, since `node-escalate` always ends the
+  call anyway (see below), but set for consistency with the documented
+  field and in case a future revision makes escalation resumable.
+- `go_back_conditions` (the documented way to return to the scripted flow
+  after a global node) is deliberately **not** set — once escalated, the
+  call always proceeds to a graceful close (`node-closing-escalated` →
+  `node-end-escalated`), per the task's explicit instruction ("tell the
+  caller a team member will personally follow up, and end the call
+  gracefully"), not back into the qualification script.
+
+### The node itself
+
+`node-escalate` is a `function` node (`tool_id: "tool-escalate"`,
+`tool_type: "shared"`, `wait_for_result: true`) — the same shape as
+`node-check-availability`/`node-upsert-lead`/`node-book-slot` — with
+`global_node_setting` added on top, and an `always_edge` to
+`node-closing-escalated` (tells the caller a team member will personally
+follow up, does not attempt to resolve whatever prompted the escalation)
+→ `node-end-escalated`. This is a new, dedicated end state, not a reuse of
+`node-end-qualified`/`node-end-unqualified` — an escalation can happen on an
+otherwise well-qualified call (a lead row may already exist) or on one that
+never got that far, so folding it into either existing qualified/unqualified
+closing message would misrepresent one case or the other.
+
+### `global_prompt` update
+
+The flow's `global_prompt` now explicitly instructs: never guess or
+improvise outside the scripted flow when unsure — call `escalate_to_human`
+with a brief reason, tell the caller a team member will personally follow
+up, and end the call gracefully; this applies no matter which part of the
+script the agent is in. This replaces the narrower RR-5 sentence that only
+covered "caller becomes upset or asks for a human immediately" with the
+fuller escalation contract requirement #4 asks for (also covering the
+ambiguous/out-of-scope case, not just an upset/human-request caller).
+
+### `POST /tools/escalate` behavior
+
+See `app/retell_tools.py`'s `escalate()` docstring for the full contract;
+the short version:
+
+- Records `calls.escalated`/`calls.escalation_reason` (new columns, migration
+  `1d0e4143ebef_add_escalated_and_escalation_reason_to_calls`) against the
+  in-progress `Call` row — a materially different signal from
+  `is_qualified_lead`/`qualification_score` (an otherwise well-qualified
+  call can still escalate, and vice versa), so it gets its own columns
+  rather than being folded into `summary` text or re-derived from the score
+  — same reasoning RR-7 already used for `is_qualified_lead`.
+- Sends exactly one heads-up SMS to `OWNER_PHONE_NUMBER` (new env var, see
+  `.env.example`) **synchronously, inline in the tool-call request** — not
+  deferred to the `run_call_analysis` background task RR-7/RR-8's
+  HubSpot/SMS chain runs off `call_ended`, which could be minutes later.
+  Reuses `app.twilio_client.TwilioClient` (RR-8's existing client), not a
+  second SMS integration.
+- Idempotent via the same `action_log` pattern as every other tool/webhook
+  endpoint here: a row keyed `f"escalation_sms:{call_id}"` gates the SMS
+  send specifically, so the agent calling this tool more than once mid-call
+  still only sends the owner one alert (the DB field write itself is a
+  cheap, safe-to-repeat upsert and isn't gated the same way).
 
 ### Request/response contract (confirmed from Retell's docs, not guessed)
 
@@ -223,6 +325,21 @@ calls regardless of how the in-call variable extraction went.
   conversation node that delivers the outcome (reflected in
   `node-closing-booked` / `node-offer-alternative` following
   `node-book-slot`/`node-check-availability`).
+- <https://docs.retellai.com/build/conversation-flow/global-node> (RR-9) —
+  global nodes: reachable from anywhere without being wired into the graph,
+  the plain-language `condition` that triggers one, that they're evaluated
+  only after a user turn, the "use sparingly" guidance (each one adds a
+  transition option the model weighs every turn), and the go-back/
+  re-trigger-cooldown mechanics.
+- <https://docs.retellai.com/api-references/create-conversation-flow>
+  (RR-9 re-read) — confirmed `global_node_setting` (referencing
+  `GlobalNodeSetting`) is a property of `NodeBaseCommon`, i.e. available on
+  any node type including `function`; and `GlobalNodeSetting`'s own fields:
+  required `condition` (string or typed `PromptCondition`/
+  `EquationCondition`/`EquationPromptCondition`), `go_back_conditions`
+  (array of `NodeEdge`, "no destination_node_id for these edges"),
+  `cool_down` (number, minimum 1 — "won't be triggered again within the
+  next N node transitions"), and the fine-tune example arrays.
 
 `voice_id: "retell-Cimo"` and `model: "gpt-4o"` are placeholder picks from
 Retell's documented examples/enums — pick an actual voice and model in the

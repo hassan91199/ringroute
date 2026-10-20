@@ -56,6 +56,14 @@ class Call(Base):
     # analysis actually runs. This is also the HubSpot-sync qualification
     # gate — see app/hubspot_sync.py.
     is_qualified_lead = Column(Boolean, nullable=True)
+    # RR-9: set by the mid-call /tools/escalate endpoint (app/retell_tools.py)
+    # when the agent hands off to a human during the call — a materially
+    # different signal from is_qualified_lead/qualification_score (an
+    # otherwise well-qualified call can still escalate, and vice versa), so
+    # it gets its own columns rather than being folded into summary text or
+    # re-derived from the score. False by default: most calls never escalate.
+    escalated = Column(Boolean, nullable=False, default=False, server_default="false")
+    escalation_reason = Column(Text, nullable=True)
     created_at = Column(DateTime, nullable=False, server_default=func.now())
     updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
 

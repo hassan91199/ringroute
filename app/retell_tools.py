@@ -1,6 +1,6 @@
 """Mid-call tool-calling endpoints Retell's agent invokes synchronously,
-while the caller is still on the line (RR-5): check-availability,
-upsert-lead, book-slot.
+while the caller is still on the line: check-availability, upsert-lead,
+book-slot (RR-5), and escalate (RR-9).
 
 These are wired into ``retell/conversation_flow.json`` as ``function`` nodes
 pointing at a root-level ``tools`` entry per node, each with
@@ -27,11 +27,37 @@ same SDK ``verify()`` entrypoint used for the general webhook scheme in
 rather than inventing a second auth scheme or skipping verification. See
 ``retell/agent_config.md`` ("Docs consulted") for the exact pages and quotes
 this was confirmed from.
+
+## RR-9: ``/tools/escalate``, the human-handoff tool
+
+A fourth tool, following the exact same wiring (shared ``CustomTool``,
+``X-Retell-Signature`` verification, same request/response contract) — but
+reachable as a Retell **global node** (``global_node_setting`` on the
+function node in ``conversation_flow.json``, confirmed live against
+<https://docs.retellai.com/api-references/create-conversation-flow> and
+<https://docs.retellai.com/build/conversation-flow/global-node> — see
+``retell/agent_config.md`` for the exact fields quoted), so the agent can
+jump to it from *any* node in the scripted flow, not just one wired-in edge,
+whenever it genuinely can't help: something outside the qualification/
+booking flow's scope, an upset caller, an explicit request for a human, or
+an ambiguous request the scripted flow has no node for.
+
+Unlike the other three tools (pure data lookups/writes with no side effect
+outside this app), this one has a real-world side effect — a heads-up SMS to
+the business owner — and it needs to fire *during or right after the call*,
+not only once the later post-call analysis background task runs (which is
+the whole point of a "live" escalation path, not just a report). So it's
+synchronous, inline in the request, reusing ``app.twilio_client.TwilioClient``
+(the same client RR-8's outbound follow-up SMS already uses) rather than
+building a second SMS path. See ``escalate()`` below for the idempotency
+gate (one owner alert per call, even if the agent calls this tool more than
+once mid-call) and ``retell/agent_config.md`` for the node wiring.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import date, timedelta
 
@@ -42,8 +68,11 @@ from sqlalchemy.orm import Session
 from app import scheduling
 from app.calls import get_or_create_call
 from app.db import get_db
-from app.models import Appointment, Call, Lead
+from app.models import ActionLog, Appointment, Call, Lead
 from app.retell_webhook import SIGNATURE_HEADER, verify_signature
+from app.twilio_client import TwilioClient, TwilioError
+
+logger = logging.getLogger("ringroute")
 
 router = APIRouter(prefix="/tools", tags=["retell-tools"])
 
@@ -290,3 +319,131 @@ async def book_slot(request: Request, db: Session = Depends(get_db)) -> dict:
         "start_time": start_local.isoformat(),
         "end_time": end_local.isoformat(),
     }
+
+
+def _get_twilio_client() -> TwilioClient | None:
+    """Construct the real Twilio client from env vars, or ``None`` if not
+    configured. Mirrors ``app.sms_outbound``'s own helper of the same name —
+    not imported from there to avoid coupling this module to that one's
+    import-time side effects, and small enough not to be worth sharing.
+    Read lazily (not at import time) so tests can monkeypatch the env vars
+    or this function itself.
+    """
+    account_sid = os.environ.get("TWILIO_ACCOUNT_SID")
+    auth_token = os.environ.get("TWILIO_AUTH_TOKEN")
+    if not account_sid or not auth_token:
+        return None
+    return TwilioClient(account_sid, auth_token)
+
+
+def _owner_alert_body(call_row: Call, lead: Lead | None, reason: str) -> str:
+    """Compose the owner heads-up SMS body: caller info if a Lead already
+    exists for this call, plus the agent's escalation reason."""
+    if lead is not None and (lead.name or lead.phone):
+        caller_line = f"Caller: {lead.name or 'name not given'} ({lead.phone or 'no callback number on file'})."
+    else:
+        caller_line = "Caller: no lead details on file yet for this call."
+    return (
+        f"RingRoute: a call was escalated to a human. {caller_line} "
+        f"Reason: {reason}"
+    )
+
+
+@router.post("/escalate")
+async def escalate(request: Request, db: Session = Depends(get_db)) -> dict:
+    """Escalate the in-progress call to a human (RR-9 — requirement #4 of the
+    original brief: "the agent escalates to a human whenever it's unsure").
+
+    Called by the agent (via the ``escalate_to_human`` global-node tool, see
+    ``retell/conversation_flow.json``) when it genuinely can't help:
+    something outside the qualification/booking flow's scope, an upset
+    caller, an explicit request for a human, or an ambiguous request the
+    scripted flow has no node for.
+
+    Args (under the tool-call envelope's ``args``):
+    - ``reason`` (string) — the agent's own brief explanation of why it's
+      escalating. Not required at the schema level (a missing/empty reason
+      still records the escalation rather than failing the whole tool call
+      over a missing explanation — the escalation itself is the important
+      signal), but defaults to a placeholder string if omitted.
+
+    Two things happen, in this order:
+
+    1. ``calls.escalated``/``calls.escalation_reason`` are written against
+       the in-progress ``Call`` row — always, even on a repeated call for
+       the same ``call_id`` (the agent invoking this tool more than once in
+       one call just updates the reason to the latest one; it's a cheap,
+       idempotent upsert either way, same as ``/tools/upsert-lead``).
+    2. A heads-up SMS to ``OWNER_PHONE_NUMBER`` is sent *synchronously*,
+       right here in the tool-call request — not deferred to the later
+       ``run_call_analysis`` background task the way the RR-7/RR-8
+       HubSpot/SMS follow-up chain is. That deferred path only runs once
+       ``call_ended`` lands with a transcript, which could be minutes after
+       this moment; the entire point of a live escalation path is that the
+       business owner finds out during or immediately after the call, not
+       only via a later report. Reuses ``app.twilio_client.TwilioClient``,
+       the same client RR-8's outbound follow-up SMS already uses, rather
+       than building a second SMS path.
+
+    Idempotent the same way every other tool/webhook endpoint in this repo
+    is: an ``action_log`` row keyed ``f"escalation_sms:{call_id}"`` gates the
+    SMS send specifically, so a call that invokes this tool twice (or a
+    retried tool-call delivery) still only sends the owner one alert — even
+    though the DB field write above happens on every call.
+
+    Never swallows an unexpected error into a false "success": a DB failure
+    here raises normally (FastAPI turns an unhandled exception into a 500,
+    which Retell's docs describe as a tool failure handed back to the
+    agent — the correct behavior, not a silent no-op). A *Twilio* send
+    failure, however, is caught and logged rather than raised — the
+    escalation was still correctly recorded against the call either way, and
+    a broken/misconfigured Twilio account shouldn't make the tool call look
+    like it failed to the agent (which could make it retry or confuse the
+    caller) when the actually-important state (the DB write) already
+    succeeded.
+    """
+    call_id, args = await _verify_and_parse(request)
+    if not call_id:
+        raise HTTPException(status_code=422, detail="missing call.call_id in tool-call request")
+
+    reason = (args.get("reason") or "").strip() or "No reason given by the agent."
+
+    call_row = get_or_create_call(db, retell_call_id=call_id)
+    call_row.escalated = True
+    call_row.escalation_reason = reason
+    db.add(call_row)
+    db.commit()
+
+    # Idempotency gate for the SMS specifically (see docstring): inserted
+    # only now, after the field write above, which is cheap/safe to repeat.
+    external_event_id = f"escalation_sms:{call_row.id}"
+    action_log = ActionLog(event_type="escalation_sms", external_event_id=external_event_id, call_id=call_row.id)
+    db.add(action_log)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        logger.info("Owner already notified for call_id=%s; not sending a second alert", call_row.id)
+        return {"escalated": True, "owner_notified": False, "message": "A team member will personally follow up."}
+
+    owner_phone = os.environ.get("OWNER_PHONE_NUMBER")
+    from_number = os.environ.get("TWILIO_FROM_NUMBER")
+    twilio = _get_twilio_client()
+    if not owner_phone or not from_number or twilio is None:
+        logger.error(
+            "OWNER_PHONE_NUMBER/TWILIO_FROM_NUMBER/Twilio credentials not fully configured; "
+            "cannot send owner escalation alert for call_id=%s",
+            call_row.id,
+        )
+        return {"escalated": True, "owner_notified": False, "message": "A team member will personally follow up."}
+
+    lead = db.query(Lead).filter(Lead.call_id == call_row.id).one_or_none()
+    body = _owner_alert_body(call_row, lead, reason)
+
+    try:
+        twilio.send_sms(to=owner_phone, from_=from_number, body=body)
+    except TwilioError:
+        logger.exception("Owner escalation alert SMS failed for call_id=%s", call_row.id)
+        return {"escalated": True, "owner_notified": False, "message": "A team member will personally follow up."}
+
+    return {"escalated": True, "owner_notified": True, "message": "A team member will personally follow up."}

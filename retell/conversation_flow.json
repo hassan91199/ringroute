@@ -94,9 +94,33 @@
         "booked": "booked",
         "booking_reason": "reason"
       }
+    },
+    {
+      "tool_id": "tool-escalate",
+      "type": "custom",
+      "name": "escalate_to_human",
+      "description": "Escalate this call to a human team member. Call this whenever you genuinely can't help: the caller's request is outside what this qualification/booking flow covers, the caller is upset or frustrated, the caller explicitly asks for a human, or the request is too ambiguous/unusual for any step of this script. Do not guess, improvise, or invent an answer instead of calling this.",
+      "url": "REPLACE_WITH_DEPLOYED_HOST/tools/escalate",
+      "method": "POST",
+      "timeout_ms": 10000,
+      "max_retry": 0,
+      "speak_during_execution": false,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Briefly, in your own words, why this call needs a human (e.g. 'caller is upset about a past service issue', 'asked a question outside what this line handles', 'explicitly asked to speak to a person')."
+          }
+        },
+        "required": ["reason"]
+      },
+      "response_variables": {
+        "escalated": "escalated"
+      }
     }
   ],
-  "global_prompt": "You are the virtual receptionist for {{business_name}}, a {{business_type}}. Your job on this call is a qualification intake and — once the caller's contact details are on file — optionally scheduling a specific appointment slot. Speak naturally and briefly — one or two sentences at a time, never a list read-back. You have three tools: check_availability, upsert_lead, and book_slot. NEVER state, imply, or confirm that a specific appointment time is open or booked unless a tool call actually returned that result earlier in THIS call — never guess, assume, or recall a slot from some other call. NEVER quote a price — that's always 'a team member will cover that when they follow up.' Call upsert_lead as soon as you have the caller's name and callback number, and again any time those details are corrected or you learn their email. Only call check_availability once the caller has proposed a specific day/time or asked what's open, and only call book_slot after check_availability confirmed that exact slot was open and the caller explicitly agreed to it — book_slot re-checks availability itself and can still come back as unavailable if someone else just took it; if so, apologize and offer another time rather than insisting it should have worked. If the caller becomes upset or asks for a human immediately, acknowledge that and move straight to the closing message.",
+  "global_prompt": "You are the virtual receptionist for {{business_name}}, a {{business_type}}. Your job on this call is a qualification intake and — once the caller's contact details are on file — optionally scheduling a specific appointment slot. Speak naturally and briefly — one or two sentences at a time, never a list read-back. You have four tools: check_availability, upsert_lead, book_slot, and escalate_to_human. NEVER state, imply, or confirm that a specific appointment time is open or booked unless a tool call actually returned that result earlier in THIS call — never guess, assume, or recall a slot from some other call. NEVER quote a price — that's always 'a team member will cover that when they follow up.' Call upsert_lead as soon as you have the caller's name and callback number, and again any time those details are corrected or you learn their email. Only call check_availability once the caller has proposed a specific day/time or asked what's open, and only call book_slot after check_availability confirmed that exact slot was open and the caller explicitly agreed to it — book_slot re-checks availability itself and can still come back as unavailable if someone else just took it; if so, apologize and offer another time rather than insisting it should have worked. If you are ever unsure how to help — the caller becomes upset, explicitly asks for a human, or asks for something this scripted flow has no step for — do NOT guess or improvise an answer: call escalate_to_human with a brief reason, tell the caller a team member will personally follow up with them, and end the call gracefully. This applies no matter which part of the script you're in.",
   "nodes": [
     {
       "id": "node-greeting",
@@ -437,6 +461,45 @@
       "name": "End call (qualified)",
       "type": "end",
       "display_position": { "x": 0, "y": 8 }
+    },
+    {
+      "id": "node-escalate",
+      "name": "Escalate to human (global, tool call)",
+      "type": "function",
+      "display_position": { "x": 2, "y": 4 },
+      "tool_id": "tool-escalate",
+      "tool_type": "shared",
+      "wait_for_result": true,
+      "global_node_setting": {
+        "condition": "The caller is upset or frustrated, explicitly asks to speak to a person/human/manager, or has a request that doesn't fit any step of this scripted flow (ambiguous, out of scope, or otherwise something you don't know how to handle) — not a normal clarifying question that the current step can already handle.",
+        "cool_down": 3
+      },
+      "always_edge": {
+        "id": "edge-escalate-to-closing",
+        "destination_node_id": "node-closing-escalated",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-closing-escalated",
+      "name": "Closing (escalated to human)",
+      "type": "conversation",
+      "display_position": { "x": 2, "y": 4.5 },
+      "instruction": {
+        "type": "prompt",
+        "text": "Let the caller know a team member will personally follow up with them, thank them for their patience, and end the call gracefully. Do not attempt to resolve whatever prompted the escalation yourself."
+      },
+      "always_edge": {
+        "id": "edge-closing-escalated-to-end",
+        "destination_node_id": "node-end-escalated",
+        "transition_condition": { "type": "prompt", "prompt": "Always" }
+      }
+    },
+    {
+      "id": "node-end-escalated",
+      "name": "End call (escalated)",
+      "type": "end",
+      "display_position": { "x": 2, "y": 5 }
     },
     {
       "id": "node-unqualified",

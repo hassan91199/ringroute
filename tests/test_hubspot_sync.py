@@ -6,7 +6,9 @@ Uses a fake HubSpot client (no network, no token needed) and an in-memory
 SQLite DB, same no-live-account discipline as RR-4/RR-5/RR-6's own tests.
 """
 
+import json
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine
@@ -172,7 +174,7 @@ def test_run_call_analysis_chains_hubspot_sync_end_to_end(sqlite_session_factory
 
     call_id = _make_call_with_lead(sqlite_session_factory)
 
-    fake_anthropic = _FakeAnthropicClient(
+    fake_openai = _FakeOpenAIClient(
         {
             "qualification_score": 0.9,
             "summary": "Caller Jane Doe needs an emergency plumbing repair and booked a slot.",
@@ -189,7 +191,7 @@ def test_run_call_analysis_chains_hubspot_sync_end_to_end(sqlite_session_factory
     post_call_analysis.run_call_analysis(
         call_id,
         "Caller: I have a burst pipe, need someone today.",
-        client=fake_anthropic,
+        client=fake_openai,
         session_factory=sqlite_session_factory,
         hubspot_client=fake_hubspot,
     )
@@ -206,32 +208,36 @@ def test_run_call_analysis_chains_hubspot_sync_end_to_end(sqlite_session_factory
     db.close()
 
 
-class _FakeToolUseBlock:
-    type = "tool_use"
-
-    def __init__(self, name, input):
-        self.name = name
-        self.input = input
-
-
 class _FakeMessage:
-    def __init__(self, content, stop_reason="tool_use"):
+    def __init__(self, content, refusal=None):
         self.content = content
-        self.stop_reason = stop_reason
+        self.refusal = refusal
 
 
-class _FakeMessages:
-    def __init__(self, tool_input: dict):
-        self.tool_input = tool_input
+class _FakeChoice:
+    def __init__(self, message, finish_reason="stop"):
+        self.message = message
+        self.finish_reason = finish_reason
+
+
+class _FakeResponse:
+    def __init__(self, choices):
+        self.choices = choices
+
+
+class _FakeCompletions:
+    """Stand-in for ``client.chat.completions`` — records every ``create()``
+    call so tests can assert both the request shape and the call count."""
+
+    def __init__(self, result: dict):
+        self.result = result
         self.create_calls: list[dict] = []
 
     def create(self, **kwargs):
-        import app.post_call_analysis as post_call_analysis
-
         self.create_calls.append(kwargs)
-        return _FakeMessage([_FakeToolUseBlock(post_call_analysis.ANALYSIS_TOOL_NAME, self.tool_input)])
+        return _FakeResponse([_FakeChoice(_FakeMessage(json.dumps(self.result)))])
 
 
-class _FakeAnthropicClient:
-    def __init__(self, tool_input: dict):
-        self.messages = _FakeMessages(tool_input)
+class _FakeOpenAIClient:
+    def __init__(self, result: dict):
+        self.chat = SimpleNamespace(completions=_FakeCompletions(result))

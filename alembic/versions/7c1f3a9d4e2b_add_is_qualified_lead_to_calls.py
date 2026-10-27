@@ -19,7 +19,7 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    # RR-7: persist Claude's own is_qualified_lead judgment (already computed
+    # RR-7: persist the model's own is_qualified_lead judgment (already computed
     # in app/post_call_analysis.py's CallAnalysis, previously discarded after
     # rendering into the flattened calls.summary text) as a real, queryable
     # column — and the gate app/hubspot_sync.py uses to decide whether a call

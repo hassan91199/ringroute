@@ -23,6 +23,7 @@ import hashlib
 import hmac
 import json
 import time
+from types import SimpleNamespace
 from datetime import datetime
 
 import pytest
@@ -206,7 +207,7 @@ def test_unexpected_hubspot_failure_does_not_block_sms_on_shared_session(sqlite_
     call_id = call_row.id
     db.close()
 
-    fake_anthropic = _FakeAnthropicClient(
+    fake_openai = _FakeOpenAIClient(
         {
             "qualification_score": 0.9,
             "summary": "Caller Jane Doe needs an emergency plumbing repair.",
@@ -236,7 +237,7 @@ def test_unexpected_hubspot_failure_does_not_block_sms_on_shared_session(sqlite_
     post_call_analysis.run_call_analysis(
         call_id,
         "Caller: I have a burst pipe, need someone today.",
-        client=fake_anthropic,
+        client=fake_openai,
         session_factory=_single_session_factory,
         hubspot_client=fake_hubspot,
         sms_client=fake_sms,
@@ -253,33 +254,39 @@ def test_unexpected_hubspot_failure_does_not_block_sms_on_shared_session(sqlite_
 # === 3. End-to-end replay: a realistic multi-step sequence, posted twice ====
 
 
-class _FakeToolUseBlock:
-    type = "tool_use"
-
-    def __init__(self, name, input):
-        self.name = name
-        self.input = input
-
-
 class _FakeMessage:
-    def __init__(self, content, stop_reason="tool_use"):
+    def __init__(self, content, refusal=None):
         self.content = content
-        self.stop_reason = stop_reason
+        self.refusal = refusal
 
 
-class _FakeMessages:
-    def __init__(self, tool_input: dict):
-        self.tool_input = tool_input
+class _FakeChoice:
+    def __init__(self, message, finish_reason="stop"):
+        self.message = message
+        self.finish_reason = finish_reason
+
+
+class _FakeResponse:
+    def __init__(self, choices):
+        self.choices = choices
+
+
+class _FakeCompletions:
+    """Stand-in for ``client.chat.completions`` — records every ``create()``
+    call so tests can assert both the request shape and the call count."""
+
+    def __init__(self, result: dict):
+        self.result = result
         self.create_calls: list[dict] = []
 
     def create(self, **kwargs):
         self.create_calls.append(kwargs)
-        return _FakeMessage([_FakeToolUseBlock(post_call_analysis.ANALYSIS_TOOL_NAME, self.tool_input)])
+        return _FakeResponse([_FakeChoice(_FakeMessage(json.dumps(self.result)))])
 
 
-class _FakeAnthropicClient:
-    def __init__(self, tool_input: dict):
-        self.messages = _FakeMessages(tool_input)
+class _FakeOpenAIClient:
+    def __init__(self, result: dict):
+        self.chat = SimpleNamespace(completions=_FakeCompletions(result))
 
 
 class _FakeHubSpotClient:
@@ -323,7 +330,7 @@ def test_end_to_end_replay_full_pipeline_is_idempotent(test_client, sqlite_sessi
     monkeypatch.setenv("BOOKING_LINK_BASE_URL", "https://example.invalid/book")
     monkeypatch.setenv("HUBSPOT_ACCESS_TOKEN", "fake-hubspot-token")
 
-    fake_anthropic = _FakeAnthropicClient(
+    fake_openai = _FakeOpenAIClient(
         {
             "qualification_score": 0.9,
             "summary": "Caller Jane Doe needs an emergency plumbing repair and booked a slot.",
@@ -338,7 +345,7 @@ def test_end_to_end_replay_full_pipeline_is_idempotent(test_client, sqlite_sessi
     fake_hubspot = _FakeHubSpotClient()
     fake_twilio = _FakeTwilioClient()
 
-    monkeypatch.setattr(post_call_analysis, "_get_client", lambda: fake_anthropic)
+    monkeypatch.setattr(post_call_analysis, "_get_client", lambda: fake_openai)
     monkeypatch.setattr(hubspot_sync, "HubSpotClient", lambda token: fake_hubspot)
     monkeypatch.setattr(sms_outbound, "_get_twilio_client", lambda: fake_twilio)
 
@@ -418,7 +425,7 @@ def test_end_to_end_replay_full_pipeline_is_idempotent(test_client, sqlite_sessi
     assert db.query(Lead).filter(Lead.call_id.in_(db.query(Call.id).filter(Call.retell_call_id == call_id))).count() == 1
     assert db.query(Appointment).count() == 1
 
-    assert len(fake_anthropic.messages.create_calls) == 1  # LLM not re-run
+    assert len(fake_openai.chat.completions.create_calls) == 1  # LLM not re-run
     assert len(fake_hubspot.upsert_calls) == 1
     assert len(fake_hubspot.note_calls) == 1
     assert len(fake_twilio.send_calls) == 1
@@ -467,7 +474,7 @@ def test_failure_persisting_analysis_result_does_not_abort_hubspot_and_sms_chain
     call_id = call_row.id
     db.close()
 
-    fake_anthropic = _FakeAnthropicClient(
+    fake_openai = _FakeOpenAIClient(
         {
             "qualification_score": 0.9,
             "summary": "Caller Jane Doe needs an emergency plumbing repair.",
@@ -497,7 +504,7 @@ def test_failure_persisting_analysis_result_does_not_abort_hubspot_and_sms_chain
     post_call_analysis.run_call_analysis(
         call_id,
         "Caller: I have a burst pipe, need someone today.",
-        client=fake_anthropic,
+        client=fake_openai,
         session_factory=lambda: shared_db,
         hubspot_client=fake_hubspot,
         sms_client=fake_sms,

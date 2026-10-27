@@ -5,7 +5,7 @@ psycopg2-binary==2.9.9
 redis==5.0.8
 python-dotenv==1.0.1
 alembic==1.13.3
-anthropic==1.17.0
+openai==3.40.0
 httpx==0.28.1
 # Required by Starlette/FastAPI's Request.form() to parse the
 # application/x-www-form-urlencoded body Twilio posts to /webhook/twilio-sms

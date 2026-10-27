@@ -16,7 +16,7 @@ sequenceDiagram
     participant Retell as Retell AI (voice agent)
     participant API as FastAPI backend
     participant DB as Postgres
-    participant Claude as Claude (post-call analysis)
+    participant LLM as OpenAI (post-call analysis)
     participant HubSpot
     participant Twilio
     participant Dashboard as Next.js dashboard
@@ -32,8 +32,8 @@ sequenceDiagram
     Note over Retell,API: POST /tools/escalate instead,<br/>any time the agent can't help
     Retell->>API: POST /webhook/retell (call_ended, transcript)
     API->>DB: write Call.transcript, status
-    API-->>Claude: analyze transcript (background task)
-    Claude-->>API: structured summary + qualification score
+    API-->>LLM: analyze transcript (background task)
+    LLM-->>API: structured summary + qualification score
     API->>DB: write summary/score/is_qualified_lead
     API->>HubSpot: upsert contact + note (if qualified)
     API->>Twilio: send follow-up SMS (if qualified)
@@ -62,7 +62,7 @@ The system this repo is building toward works in five steps:
    qualification score, and status.
 
 Target stack: Python/FastAPI, PostgreSQL, Redis (queue/idempotency), Next.js,
-Retell or Vapi, Twilio (SMS + SIP), OpenAI/Claude for post-call summary/scoring, one
+Retell or Vapi, Twilio (SMS + SIP), OpenAI for post-call summary/scoring, one
 CRM API, Docker.
 
 ## Out of scope
@@ -106,7 +106,7 @@ Done so far:
   by a hardcoded Mon-Fri/9-5/1-hour-slot policy (`app/scheduling.py`) with no
   external calendar integration.
 - Real post-call analysis (`app/post_call_analysis.py`): once `call_ended`
-  lands with a transcript, a Claude tool-use call generates a structured
+  lands with a transcript, an OpenAI Structured Outputs call generates a structured
   summary and qualification score tailored to this business's qualification
   flow (lead quality, service requested, urgency, booking outcome), stored
   in `calls.summary`/`calls.qualification_score`. Runs as a background task
@@ -118,7 +118,7 @@ Done so far:
   chained directly onto the end of the RR-6 analysis run, so it fires as
   soon as both the `Lead` row and the analysis result exist together. Gated
   on a new, queryable `calls.is_qualified_lead` column (persisted straight
-  from Claude's own structured judgment, not re-derived from
+  from the model's own structured judgment, not re-derived from
   `qualification_score` or parsed back out of `calls.summary`) — only
   qualified leads get pushed. Upserts a HubSpot contact by email (falling
   back to phone) via HubSpot's own `batch/upsert` endpoint, then attaches
@@ -231,7 +231,7 @@ a checklist — not a substitute for actually doing it.
    a Twilio account with a real number (`TWILIO_ACCOUNT_SID`/
    `TWILIO_AUTH_TOKEN`/`TWILIO_FROM_NUMBER`); a HubSpot account (free dev
    tier is fine) with a private app token
-   (`HUBSPOT_ACCESS_TOKEN`); an `ANTHROPIC_API_KEY` with real quota.
+   (`HUBSPOT_ACCESS_TOKEN`); an `OPENAI_API_KEY` with real quota.
 3. **Place one real inbound call** to the Retell number, playing a realistic
    caller (e.g. the same "leaking water heater" scenario already used in
    `scripts/seed_demo_data.py`, so the recording matches what's already

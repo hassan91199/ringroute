@@ -50,7 +50,7 @@ class Call(Base):
     qualification_score = Column(Float, nullable=True)
     # RR-7: persisted alongside summary/qualification_score by
     # app/post_call_analysis.py, straight from CallAnalysis.is_qualified_lead
-    # (Claude's own yes/no judgment call) rather than re-derived later from
+    # (the model's own yes/no judgment call) rather than re-derived later from
     # qualification_score or parsed back out of the flattened summary text.
     # Nullable because it (like summary/qualification_score) is unset until
     # analysis actually runs. This is also the HubSpot-sync qualification

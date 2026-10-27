@@ -31,7 +31,7 @@ RR-6/7/8 already covered on their own.
 
 ### Fail-closed, and what's left partially applied
 
-Every external integration (Claude analysis, HubSpot, Twilio) fails
+Every external integration (OpenAI analysis, HubSpot, Twilio) fails
 closed: a missing credential or a non-2xx response is logged and the
 specific side effect (the LLM-generated summary, the HubSpot contact, the
 SMS) simply doesn't happen, leaving the pre-existing state (the bare `Call`/

@@ -2,7 +2,7 @@
 
 This writes ``Call``/``Lead``/``Appointment``/``SmsMessage`` rows directly
 into the DB via ``app.db``/``app.models`` — it does **not** go through the
-live webhook/LLM/Twilio pipeline (no Retell signature, no Claude call, no
+live webhook/LLM/Twilio pipeline (no Retell signature, no OpenAI call, no
 real SMS send). It exists purely so there's something realistic to look at
 when verifying the dashboard renders correctly, and it's reused as-is for
 RR-11's recorded demo.

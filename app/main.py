@@ -9,7 +9,7 @@ unique ``external_event_id`` constraint so a retried delivery doesn't get
 reprocessed.
 
 RR-6 adds real post-call analysis: once ``call_ended`` lands with a
-transcript, a Claude tool-use call generates a structured summary and
+transcript, an OpenAI structured-output call generates a structured summary and
 qualification score (``app/post_call_analysis.py``), replacing the earlier
 placeholder that just mirrored Retell's own ``call_analysis.call_successful``
 boolean on the later ``call_analyzed`` event.

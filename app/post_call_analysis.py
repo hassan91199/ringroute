@@ -3,7 +3,7 @@
 Replaces the RR-4 placeholder — which just mapped Retell's own generic
 ``call_analysis.call_successful`` boolean onto ``calls.qualification_score``
 — with a structured summary and qualification score generated ourselves from
-the raw transcript, via a Claude tool-use call. This reflects what *this*
+the raw transcript, via an OpenAI Structured Outputs call. This reflects what *this*
 business actually cares about (per the qualification flow documented in
 ``retell/agent_config.md``/``retell/conversation_flow.json``: caller name,
 callback number, service needed, urgency, whether a slot was booked), rather
@@ -28,7 +28,7 @@ subscription that includes it) — it just no longer writes anything into
 
 The LLM call runs via ``fastapi.BackgroundTasks`` (scheduled in
 ``app/main.py``, executed by ``run_call_analysis`` below) rather than inline
-in the webhook handler, so a slow/rate-limited Claude request never holds
+in the webhook handler, so a slow/rate-limited OpenAI request never holds
 open Retell's webhook response (Retell expects a prompt bare 2xx and retries
 on timeout, which would otherwise risk *more* duplicate deliveries, not
 fewer). It also runs instead of a Redis-backed queue/worker: for this demo's
@@ -56,27 +56,29 @@ constraint first. Nothing here re-checks "have I already analyzed this
 call": that's deliberate, since the single existing gate already covers it
 and a second check would just be the same guarantee reimplemented twice.
 
-## Structured output mechanism: a strict tool call, not free-text JSON
+## Structured output mechanism: OpenAI Structured Outputs, not free-text JSON
 
-``record_call_analysis`` is declared as a real tool with ``strict: true`` and
-an explicit JSON Schema (``additionalProperties: false`` + ``required``).
-Per Anthropic's current docs (``output_config``/strict-tool-use reference
-bundled with this session's ``claude-api`` skill, cross-checked against the
-installed ``anthropic`` 1.17.0 SDK's ``messages.create`` signature): with
-``strict: true``, the API itself guarantees ``tool_use.input`` validates
-against the schema — not "ask nicely for JSON and hope ``json.loads``
-succeeds downstream." ``tool_choice`` is left at ``{"type": "auto"}``
-(default) rather than forced (``{"type": "tool", "name": ...}``): forcing a
-tool call is a hard 400 on Claude Opus 5.5 and current-generation Sonnet
-(the model this module defaults to) per that same reference, so the
-"forced" half of the guarantee instead comes from the system prompt's
-explicit instruction to always call the tool, with ``strict`` guaranteeing
-*that* call's shape once made.
+The call uses Chat Completions with ``response_format={"type":
+"json_schema", "json_schema": {"name": ..., "strict": True, "schema":
+...}}``. Per OpenAI's current Structured Outputs guide
+(developers.openai.com/api/docs/guides/structured-outputs) and the installed
+``openai`` SDK's ``chat.completions.create`` signature: with ``strict:
+True`` the API constrains generation so ``message.content`` is JSON that
+validates against the schema (every property in ``required``,
+``additionalProperties: false`` on every object, nullable fields as
+``["string", "null"]`` unions) — not "ask nicely for JSON and hope
+``json.loads`` succeeds downstream." ``minimum``/``maximum`` are supported
+keywords for non-fine-tuned models, so the schema is unchanged from the
+original; ``CallAnalysis.from_tool_input`` still clamps the score
+client-side as a cheap safety net. If the model declines, the message
+carries a ``refusal`` string instead of ``content``, and a response cut off
+by the token limit has ``finish_reason == "length"``; both raise
+``CallAnalysisError``.
 
 ## RR-7: HubSpot sync chained onto the end of this run
 
 ``run_call_analysis`` also persists the new ``calls.is_qualified_lead``
-column (Claude's own boolean, not re-derived from ``qualification_score``
+column (the model's own boolean, not re-derived from ``qualification_score``
 or the rendered summary text) and, right after committing it, calls
 ``app.hubspot_sync.sync_lead_to_hubspot`` with the same ``CallAnalysis``
 object. See that module's docstring for the qualification gate, the two
@@ -109,11 +111,14 @@ from app.models import Call
 
 logger = logging.getLogger("ringroute")
 
-# No user-specified model for this task; defaults to the current Opus per
-# this session's claude-api skill guidance ("always claude-opus-5-5 unless
-# told otherwise"). Overridable via env for cost reasons in a non-demo
-# deployment without touching code.
-ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_ANALYSIS_MODEL", "claude-opus-5-5")
+# Default is OpenAI's cheapest current small model that supports Structured
+# Outputs (gpt-5-mini is listed as deprecated in OpenAI's model docs).
+# Overridable via env without touching code.
+OPENAI_MODEL = os.environ.get("OPENAI_ANALYSIS_MODEL", "gpt-6-luna")
+
+# Reasoning models count hidden reasoning tokens against this limit, so it is
+# deliberately generous relative to the ~200-token JSON answer.
+MAX_COMPLETION_TOKENS = 4096
 
 _URGENCY_VALUES = ["emergency", "this_week", "flexible", "just_researching", "unknown"]
 
@@ -185,24 +190,27 @@ ANALYSIS_JSON_SCHEMA = {
     "additionalProperties": False,
 }
 
-ANALYSIS_TOOL_NAME = "record_call_analysis"
+ANALYSIS_SCHEMA_NAME = "record_call_analysis"
 
-ANALYSIS_TOOL = {
-    "name": ANALYSIS_TOOL_NAME,
-    "description": (
-        "Record the structured analysis of one finished inbound call for "
-        "RingRoute's lead-qualification pipeline. Call this exactly once, "
-        "after reading the whole transcript."
-    ),
-    "strict": True,
-    "input_schema": ANALYSIS_JSON_SCHEMA,
+RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": ANALYSIS_SCHEMA_NAME,
+        "description": (
+            "Structured analysis of one finished inbound call for "
+            "RingRoute's lead-qualification pipeline."
+        ),
+        "strict": True,
+        "schema": ANALYSIS_JSON_SCHEMA,
+    },
 }
 
 SYSTEM_PROMPT = (
     "You are RingRoute's post-call analyst for a service-business AI phone "
     "receptionist. You will be given the full transcript of one finished "
-    "inbound call. Read it, then call the `record_call_analysis` tool "
-    "exactly once with your analysis — do not respond with plain text.\n\n"
+    "inbound call. Read it, then respond with your analysis "
+    "as a single JSON object matching the required schema — no other "
+    "text.\n\n"
     "Judge the caller's genuine interest the way an experienced human "
     "receptionist reviewing the call would: a caller who gives their name "
     "but then says they're not interested, or who was clearly a wrong "
@@ -214,7 +222,7 @@ SYSTEM_PROMPT = (
 
 
 class CallAnalysisError(RuntimeError):
-    """Raised when Claude's response doesn't contain the expected tool call."""
+    """Raised when the model's response has no usable structured output (refusal, truncation, empty or unparseable content)."""
 
 
 @dataclass
@@ -281,56 +289,66 @@ class CallAnalysis:
 
 
 def build_messages(transcript: str) -> list[dict]:
-    return [{"role": "user", "content": f"Call transcript:\n\n{transcript}"}]
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": f"Call transcript:\n\n{transcript}"},
+    ]
 
 
 def _get_client():
-    """Construct the real Anthropic client. Overridden in tests via ``client=``."""
-    import anthropic
+    """Construct the real OpenAI client. Overridden in tests via ``client=``."""
+    import openai
 
-    return anthropic.Anthropic()  # resolves ANTHROPIC_API_KEY from the environment
+    return openai.OpenAI()  # resolves OPENAI_API_KEY from the environment
 
 
 def analyze_transcript(transcript: str, *, client=None) -> CallAnalysis:
     """Run the structured-output analysis call for one transcript.
 
     ``client`` is the test seam: pass a fake object exposing
-    ``.messages.create(...)`` to verify prompt-building and result-parsing
-    without a real Anthropic account. With no transcript, this short-circuits
+    ``.chat.completions.create(...)`` to verify prompt-building and result-parsing
+    without a real OpenAI account. With no transcript, this short-circuits
     with no API call at all.
     """
     if not transcript or not transcript.strip():
         return CallAnalysis.empty_transcript()
 
     client = client or _get_client()
-    response = client.messages.create(
-        model=ANTHROPIC_MODEL,
-        max_tokens=1024,
-        system=SYSTEM_PROMPT,
+    response = client.chat.completions.create(
+        model=OPENAI_MODEL,
+        max_completion_tokens=MAX_COMPLETION_TOKENS,
         messages=build_messages(transcript),
-        tools=[ANALYSIS_TOOL],
-        tool_choice={"type": "auto"},
+        response_format=RESPONSE_FORMAT,
     )
 
-    tool_use = next(
-        (
-            block
-            for block in response.content
-            if getattr(block, "type", None) == "tool_use" and getattr(block, "name", None) == ANALYSIS_TOOL_NAME
-        ),
-        None,
-    )
-    if tool_use is None:
-        raise CallAnalysisError(
-            f"Claude did not call {ANALYSIS_TOOL_NAME}; stop_reason={getattr(response, 'stop_reason', None)!r}"
-        )
+    choices = getattr(response, "choices", None) or []
+    if not choices:
+        raise CallAnalysisError("OpenAI response contained no choices")
+    choice = choices[0]
+    message = choice.message
+    finish_reason = getattr(choice, "finish_reason", None)
 
-    tool_input = tool_use.input
-    if isinstance(tool_input, str):
-        # Defensive: strict mode guarantees validity, but inputs always arrive
-        # as JSON text over the wire — never string-match it, always parse it.
-        tool_input = json.loads(tool_input)
-    return CallAnalysis.from_tool_input(tool_input)
+    refusal = getattr(message, "refusal", None)
+    if refusal:
+        raise CallAnalysisError(f"OpenAI refused the analysis request: {refusal!r}")
+    if finish_reason == "length":
+        raise CallAnalysisError("OpenAI response was truncated (finish_reason='length')")
+
+    content = getattr(message, "content", None)
+    if not content or not str(content).strip():
+        raise CallAnalysisError(f"OpenAI returned no content; finish_reason={finish_reason!r}")
+    try:
+        # Strict mode guarantees schema-valid JSON, but it still arrives as
+        # text over the wire — always parse it, never string-match it.
+        tool_input = json.loads(content)
+    except (TypeError, ValueError) as exc:
+        raise CallAnalysisError(f"OpenAI content was not valid JSON: {exc}") from exc
+    if not isinstance(tool_input, dict):
+        raise CallAnalysisError("OpenAI content was not a JSON object")
+    try:
+        return CallAnalysis.from_tool_input(tool_input)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CallAnalysisError(f"OpenAI output missing/invalid fields: {exc!r}") from exc
 
 
 def run_call_analysis(

@@ -12,12 +12,12 @@ ordering (e.g. waiting on a later ``call_analyzed`` webhook). Pulled out into
 its own module/function (rather than inlined in ``post_call_analysis.py``)
 because it's a distinct external integration with its own docstring's worth
 of HubSpot-specific reasoning — keeping it separate keeps that reasoning
-next to the code it explains instead of mixed into the Claude-analysis
+next to the code it explains instead of mixed into the LLM-analysis
 module's own.
 
 ## Qualification gate: the new ``calls.is_qualified_lead`` column
 
-Gates on ``CallAnalysis.is_qualified_lead`` directly — the boolean Claude's
+Gates on ``CallAnalysis.is_qualified_lead`` directly — the boolean the model's
 structured analysis already computed, passed in by the caller right after
 it's computed, before it's discarded. This was a deliberate choice over the
 two alternatives:

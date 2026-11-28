@@ -293,3 +293,25 @@ class _FakeCompletions:
 class _FakeOpenAIClient:
     def __init__(self, result: dict):
         self.chat = SimpleNamespace(completions=_FakeCompletions(result))
+
+
+# --- Without BOOKING_LINK_BASE_URL the message has no link or placeholder ---
+
+
+@pytest.mark.parametrize("booked", [True, False])
+def test_no_booking_link_configured_reads_cleanly(sqlite_session_factory, monkeypatch, booked):
+    monkeypatch.delenv("BOOKING_LINK_BASE_URL", raising=False)
+    appointment_start = datetime(2026, 7, 6, 17, 0) if booked else None
+    call_id, _ = _make_call_with_lead(sqlite_session_factory, appointment_start=appointment_start)
+    fake = FakeTwilioClient()
+
+    db = sqlite_session_factory()
+    call_row = db.query(Call).filter(Call.id == call_id).one()
+    sms_outbound.send_sms_for_call(db, call_row, _analysis(appointment_booked=booked), client=fake)
+
+    body = fake.send_calls[0]["body"]
+    assert "lead_id" not in body
+    assert "not configured" not in body
+    assert "?" not in body.replace("Need to change it?", "")
+    assert ("Just give us a call." in body) if booked else ("will call you shortly" in body)
+    db.close()

@@ -34,8 +34,8 @@ Two variants, chosen by ``analysis.appointment_booked``:
   time) and rendered in the business's local timezone via
   ``app.scheduling.from_utc_naive`` rather than a bare UTC timestamp a
   caller has no reason to expect.
-- **Not booked**: a "pick a time" message pointing at the booking-link
-  placeholder (see ``_booking_link`` below).
+- **Not booked**: a "pick a time" message with the booking link, or, when
+  no link is configured, a note that the team will call to schedule.
 
 Both end with "Reply STOP to opt out." — standard SMS compliance practice,
 not optional polish; this repo doesn't register with/configure a carrier's
@@ -97,14 +97,17 @@ from app.twilio_client import TwilioClient, TwilioError
 logger = logging.getLogger("ringroute")
 
 
-def _booking_link(lead: Lead) -> str:
+def _booking_link(lead: Lead) -> str | None:
+    """The booking/reschedule link for this lead, or None if none is configured.
+
+    Without ``BOOKING_LINK_BASE_URL`` the message leaves the link out entirely
+    rather than sending a placeholder (an earlier version glued
+    "(booking link not configured)?lead_id=N" into a real, screen-recorded
+    SMS, which read as broken).
+    """
     base_url = os.environ.get("BOOKING_LINK_BASE_URL")
     if not base_url:
-        # Fails closed into a visibly-not-a-URL placeholder rather than
-        # omitting the link entirely or fabricating a fake domain — if this
-        # ever lands in a real (possibly screen-recorded) message, it should
-        # be obvious the env var isn't configured, not look like a dead link.
-        base_url = "(booking link not configured)"
+        return None
     return f"{base_url.rstrip('/')}?lead_id={lead.id}"
 
 
@@ -119,16 +122,15 @@ def _compose_message(lead: Lead, analysis: CallAnalysis, appointment: Appointmen
         # elsewhere) — a leading zero on the day/hour is a fine tradeoff for
         # not depending on platform-specific strftime behavior.
         when = local_start.strftime("%A, %B %d at %I:%M %p %Z")
-        body = (
-            f"{greeting}, this confirms your appointment for {when}. "
-            f"Need to change it? {link} "
-            "Reply STOP to opt out."
-        )
+        change = f"Need to change it? {link} " if link else "Need to change it? Just give us a call. "
+        body = f"{greeting}, this confirms your appointment for {when}. {change}Reply STOP to opt out."
     else:
-        body = (
-            f"{greeting}, thanks for calling! Pick a time that works for you here: {link} "
-            "Reply STOP to opt out."
+        next_step = (
+            f"Pick a time that works for you here: {link} "
+            if link
+            else "A member of our team will call you shortly to find a time. "
         )
+        body = f"{greeting}, thanks for calling! {next_step}Reply STOP to opt out."
     return body
 
 

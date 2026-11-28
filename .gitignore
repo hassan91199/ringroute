@@ -21,3 +21,6 @@ docker-compose.override.yml
 
 # Retell IDs saved by scripts/retell_setup.py (environment-specific)
 retell/.retell_state.json
+
+# HubSpot ids created by scripts/seed_hubspot_demo.py
+scripts/.hubspot_demo_seed.json

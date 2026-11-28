@@ -69,7 +69,7 @@ def _seed(db) -> None:
         started_at=now - timedelta(days=2, hours=3),
         ended_at=now - timedelta(days=2, hours=3) + timedelta(minutes=6),
         transcript=(
-            "Agent: Thanks for calling Riverside Plumbing & Rooter, this is Mia, "
+            "Agent: Thank you for calling Summit Plumbing & Heating, this is the virtual receptionist, "
             "how can I help you today?\n"
             "Caller: Hi, yeah, I've got a water heater that's leaking pretty bad "
             "in the garage, I need someone out as soon as possible.\n"
@@ -107,7 +107,7 @@ def _seed(db) -> None:
         started_at=now - timedelta(days=1, hours=5),
         ended_at=now - timedelta(days=1, hours=5) + timedelta(minutes=4),
         transcript=(
-            "Agent: Thanks for calling Riverside Plumbing & Rooter, this is Mia, "
+            "Agent: Thank you for calling Summit Plumbing & Heating, this is the virtual receptionist, "
             "how can I help you today?\n"
             "Caller: Hey, I think I have a slow drain in my kitchen, it's been "
             "backing up for a few days. Not an emergency, just annoying.\n"
@@ -144,7 +144,7 @@ def _seed(db) -> None:
         started_at=now - timedelta(hours=14),
         ended_at=now - timedelta(hours=14) + timedelta(minutes=2),
         transcript=(
-            "Agent: Thanks for calling Riverside Plumbing & Rooter, this is Mia, "
+            "Agent: Thank you for calling Summit Plumbing & Heating, this is the virtual receptionist, "
             "how can I help you today?\n"
             "Caller: Hi, do you guys do, like, general handyman stuff? Like "
             "hanging shelves and patching drywall?\n"
@@ -175,7 +175,7 @@ def _seed(db) -> None:
         started_at=now - timedelta(hours=3),
         ended_at=now - timedelta(hours=3) + timedelta(minutes=5),
         transcript=(
-            "Agent: Thanks for calling Riverside Plumbing & Rooter, this is Mia, "
+            "Agent: Thank you for calling Summit Plumbing & Heating, this is the virtual receptionist, "
             "how can I help you today?\n"
             "Caller: This is the third time I've called about the same job you "
             "guys botched last month, I want to talk to the owner right now, "
@@ -253,7 +253,7 @@ def _seed(db) -> None:
             from_number="+15559876543",
             to_number=lead_1.phone,
             body=(
-                f"Hi Daniel, this is Riverside Plumbing & Rooter confirming your "
+                f"Hi Daniel, this is Summit Plumbing & Heating confirming your "
                 f"appointment today at {appointment_1_start.strftime('%-I:%M %p')}. "
                 f"Reply YES to confirm."
             ),
@@ -277,7 +277,7 @@ def _seed(db) -> None:
             from_number="+15559876543",
             to_number=lead_2.phone,
             body=(
-                "Hi Priya, thanks for calling Riverside Plumbing & Rooter! Pick a "
+                "Hi Priya, thanks for calling Summit Plumbing & Heating! Pick a "
                 "time that works for you here: https://ringroute-demo.example.com/"
                 f"book?lead_id={lead_2.id}"
             ),

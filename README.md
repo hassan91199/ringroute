@@ -45,25 +45,24 @@ sequenceDiagram
     API-->>Dashboard: call list + detail (read-only)
 ```
 
-## Target architecture
+## Architecture
 
-The system this repo is building toward works in five steps:
+The system works in five steps:
 
-1. **Inbound call handling** — a voice AI platform (Retell AI or Vapi — not yet chosen)
+1. **Inbound call handling** — Retell AI
    answers the call and runs a scripted qualification flow with the caller.
 2. **Mid-call tool use** — the voice agent calls out to a FastAPI backend over
    webhooks to check availability, create or update a lead record, and book a slot.
 3. **Post-call processing** — the call transcript and a structured summary are saved
-   to PostgreSQL, the lead is pushed to a CRM (not yet chosen), and a 2-way SMS
+   to PostgreSQL, the lead is pushed to HubSpot, and a 2-way SMS
    follow-up with a booking link goes out via Twilio.
 4. **Human handoff** — the agent escalates to a human whenever it's unsure, and an
    action log ensures the same lead is never processed twice.
 5. **Dashboard** — a small Next.js app lists calls, and shows each call's transcript,
    qualification score, and status.
 
-Target stack: Python/FastAPI, PostgreSQL, Redis (queue/idempotency), Next.js,
-Retell or Vapi, Twilio (SMS + SIP), OpenAI for post-call summary/scoring, one
-CRM API, Docker.
+Stack: Python/FastAPI, PostgreSQL, Redis, Next.js, Retell AI, Twilio (SMS),
+OpenAI for post-call summary/scoring, HubSpot, Docker.
 
 ## Out of scope
 
@@ -203,18 +202,24 @@ Still open, matching the five-step architecture above:
   scoped to the calls dashboard only; the booking page itself is a
   separate, not-yet-started task).
 
-## Demo recording (RR-11) — not yet done, requires live accounts
+## Demo recording (RR-11) — in progress
 
-Everything above is built and independently verified against stubbed/fake
-external services (no real Retell/HubSpot/Twilio account was ever used —
-see each task's ClickUp comments in
-[proj-ringroute](https://app.clickup.com/t/z8tj1hb41t) for exactly how each
-piece was tested without one). Placing one real test call and recording it
-is a different kind of step: it needs real, live accounts and a human
-actually making a phone call, which per `strategies/demo_deployment_strategy.md`
-and `AGENTS.md`'s "Decisions already made" is deliberately **not** something
-an agent sets up or runs on its own initiative. This section is prep work —
-a checklist — not a substitute for actually doing it.
+Everything above was first built and verified against stubbed external
+services (see each task's ClickUp comments in
+[proj-ringroute](https://app.clickup.com/t/z8tj1hb41t)). Live status:
+
+- **Retell + OpenAI: live-tested.** A real phone call to the Retell number
+  went through the whole agent flow: the lead was saved with the caller's
+  number, a weekday slot was checked and booked mid-call, and the post-call
+  OpenAI analysis scored it as a qualified lead. `scripts/retell_setup.py`
+  creates or repoints the Retell agent and number for each session.
+- **HubSpot + Twilio: accounts not set up yet.** `scripts/twilio_setup.py`
+  is ready to point the Twilio number's SMS webhook at the app.
+
+The step-by-step session runbook (bring-up, the caller's lines, the shot list,
+tear-down) is **[`docs/demo-run.md`](docs/demo-run.md)**. Recording needs real
+accounts and a human placing the call, so it is never something an agent runs
+unattended.
 
 **What has to happen, in order, once this is picked up:**
 

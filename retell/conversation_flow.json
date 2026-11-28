@@ -55,7 +55,7 @@
         "type": "object",
         "properties": {
           "name": { "type": "string", "description": "The caller's full name." },
-          "phone": { "type": "string", "description": "The caller's callback phone number." },
+          "phone": { "type": "string", "description": "The caller's callback phone number, as digits (e.g. +14155550123). If the caller said to use the number they are calling from, pass {{user_number}}. Never pass words instead of digits." },
           "email": { "type": "string", "description": "The caller's email address, if given." },
           "urgency": {
             "type": "string",
@@ -120,7 +120,7 @@
       }
     }
   ],
-  "global_prompt": "You are the virtual receptionist for {{business_name}}, a {{business_type}}. Your job on this call is a qualification intake and — once the caller's contact details are on file — optionally scheduling a specific appointment slot. Speak naturally and briefly — one or two sentences at a time, never a list read-back. You have four tools: check_availability, upsert_lead, book_slot, and escalate_to_human. NEVER state, imply, or confirm that a specific appointment time is open or booked unless a tool call actually returned that result earlier in THIS call — never guess, assume, or recall a slot from some other call. NEVER quote a price — that's always 'a team member will cover that when they follow up.' Call upsert_lead as soon as you have the caller's name and callback number, and again any time those details are corrected or you learn their email. Only call check_availability once the caller has proposed a specific day/time or asked what's open, and only call book_slot after check_availability confirmed that exact slot was open and the caller explicitly agreed to it — book_slot re-checks availability itself and can still come back as unavailable if someone else just took it; if so, apologize and offer another time rather than insisting it should have worked. If you are ever unsure how to help — the caller becomes upset, explicitly asks for a human, or asks for something this scripted flow has no step for — do NOT guess or improvise an answer: call escalate_to_human with a brief reason, tell the caller a team member will personally follow up with them, and end the call gracefully. This applies no matter which part of the script you're in.",
+  "global_prompt": "You are the virtual receptionist for {{business_name}}, a {{business_type}}. It is currently {{current_time}}. The next two weeks are: {{current_calendar}}. When the caller names a relative day (today, tomorrow, Monday, next week), turn it into the exact date from that calendar before calling a tool, and say the date back to them. Your job on this call is a qualification intake and — once the caller's contact details are on file — optionally scheduling a specific appointment slot. Speak naturally and briefly — one or two sentences at a time, never a list read-back. You have four tools: check_availability, upsert_lead, book_slot, and escalate_to_human. NEVER state, imply, or confirm that a specific appointment time is open or booked unless a tool call actually returned that result earlier in THIS call — never guess, assume, or recall a slot from some other call. NEVER quote a price — that's always 'a team member will cover that when they follow up.' Call upsert_lead as soon as you have the caller's name and callback number, and again any time those details are corrected or you learn their email. Only call check_availability once the caller has proposed a specific day/time or asked what's open, and only call book_slot after check_availability confirmed that exact slot was open and the caller explicitly agreed to it — book_slot re-checks availability itself and can still come back as unavailable if someone else just took it; if so, apologize and offer another time rather than insisting it should have worked. If you are ever unsure how to help — the caller becomes upset, explicitly asks for a human, or asks for something this scripted flow has no step for — do NOT guess or improvise an answer: call escalate_to_human with a brief reason, tell the caller a team member will personally follow up with them, and end the call gracefully. This applies no matter which part of the script you're in.",
   "nodes": [
     {
       "id": "node-greeting",
@@ -187,7 +187,7 @@
       "display_position": { "x": 0, "y": 2 },
       "instruction": {
         "type": "prompt",
-        "text": "Ask for the caller's full name and the best phone number to call them back on."
+        "text": "Ask for the caller's full name. They are calling from {{user_number}}; ask whether that is the best number to call them back on, and only ask for a different number if they say no."
       },
       "always_edge": {
         "id": "edge-contact-to-service",
@@ -239,7 +239,7 @@
         {
           "type": "string",
           "name": "callback_number",
-          "description": "The best phone number to reach the caller back on, as given during the call."
+          "description": "The best phone number to reach the caller back on, as digits. If the caller said to use the number they are calling from, use {{user_number}}. Never store words like 'this number' here."
         },
         {
           "type": "string",
@@ -280,7 +280,7 @@
       "display_position": { "x": 0, "y": 6 },
       "instruction": {
         "type": "prompt",
-        "text": "Briefly read back the caller's name, callback number, service needed, and urgency to confirm it's correct, and ask them to correct anything that's wrong."
+        "text": "Briefly read back the caller's name, callback number (say the actual digits), service needed, and urgency to confirm it's correct, and ask them to correct anything that's wrong."
       },
       "edges": [
         {
@@ -289,6 +289,14 @@
           "transition_condition": {
             "type": "prompt",
             "prompt": "The caller says one or more of the details read back were wrong and wants to correct them."
+          }
+        },
+        {
+          "id": "edge-confirm-requested-time",
+          "destination_node_id": "node-check-availability",
+          "transition_condition": {
+            "type": "prompt",
+            "prompt": "The caller confirms the details are correct AND earlier in this call already asked for a specific day and time for the appointment."
           }
         }
       ],
@@ -305,7 +313,7 @@
       "display_position": { "x": 0, "y": 6.5 },
       "instruction": {
         "type": "prompt",
-        "text": "Ask the caller if they'd like to schedule a specific appointment time right now, or would rather have a team member follow up to arrange it."
+        "text": "Ask one yes/no question: would they like you to book an appointment time for them now? Do not offer a second option in the same question."
       },
       "edges": [
         {
@@ -313,7 +321,7 @@
           "destination_node_id": "node-ask-preferred-time",
           "transition_condition": {
             "type": "prompt",
-            "prompt": "The caller wants to schedule a specific appointment time right now."
+            "prompt": "The caller says yes, names a day or time, or otherwise wants an appointment booked now."
           }
         }
       ],

@@ -224,3 +224,50 @@ def test_escalation_without_owner_phone_configured_still_records(test_client, sq
     call_row = db.query(Call).filter(Call.retell_call_id == "call-no-owner-1").one()
     assert call_row.escalated is True
     db.close()
+
+
+# --- upsert-lead: caller-ID fallback when the caller gives no usable number ---
+
+
+def _post_upsert(test_client, *, call_id, args, from_number=None):
+    call = {"call_id": call_id}
+    if from_number is not None:
+        call["from_number"] = from_number
+    raw = json.dumps({"name": "upsert_lead", "call": call, "args": args}).encode("utf-8")
+    return test_client.post(
+        "/tools/upsert-lead",
+        content=raw,
+        headers={"content-type": "application/json", "x-retell-signature": _sign(raw)},
+    )
+
+
+def test_upsert_lead_uses_caller_id_when_phone_is_not_a_number(test_client):
+    resp = _post_upsert(
+        test_client,
+        call_id="call-phone-1",
+        args={"name": "John", "phone": "the one I'm calling you from"},
+        from_number="+14155550123",
+    )
+    assert resp.status_code == 200
+    assert resp.json()["phone"] == "+14155550123"
+
+
+def test_upsert_lead_keeps_a_real_phone_over_caller_id(test_client):
+    resp = _post_upsert(
+        test_client,
+        call_id="call-phone-2",
+        args={"name": "John", "phone": "(415) 555-0199"},
+        from_number="+14155550123",
+    )
+    assert resp.json()["phone"] == "(415) 555-0199"
+
+
+def test_upsert_lead_does_not_overwrite_real_phone_with_caller_id_later(test_client):
+    _post_upsert(test_client, call_id="call-phone-3", args={"phone": "+14155550199"}, from_number="+14155550123")
+    resp = _post_upsert(test_client, call_id="call-phone-3", args={"email": "j@example.com"}, from_number="+14155550123")
+    assert resp.json()["phone"] == "+14155550199"
+
+
+def test_upsert_lead_leaves_phone_empty_without_caller_id(test_client):
+    resp = _post_upsert(test_client, call_id="call-phone-4", args={"name": "John", "phone": "this one"})
+    assert resp.json()["phone"] is None

@@ -5,13 +5,14 @@ swaps every ``REPLACE_WITH_DEPLOYED_HOST`` placeholder for ``--host`` (the
 public URL the app is reachable at, e.g. an ngrok tunnel), sets the demo
 business name, then:
 
-1. creates the conversation flow, or updates it if one was created before;
-2. creates the agent pointing at that flow, or updates it;
+1. creates a new conversation flow (Retell can't update one that uses
+   shared tools, so each run makes a fresh one);
+2. creates the agent pointing at that flow, or updates the existing agent;
 3. with ``--phone-number``, binds that Retell number's inbound calls to the agent.
 
 The IDs Retell returns are saved to ``retell/.retell_state.json`` (gitignored,
-environment-specific) so reruns update the same flow/agent instead of creating
-duplicates. Rerun it whenever the tunnel URL changes.
+environment-specific) so reruns update the same agent instead of creating a
+duplicate. Rerun it whenever the tunnel URL changes.
 
 Needs ``RETELL_API_KEY`` in the environment or ``.env``.
 
@@ -100,22 +101,18 @@ def setup(
     """Run the create-or-update sequence.
 
     Updates ``state`` in place as each step succeeds, so a failure part-way
-    (e.g. the agent call is rejected) still leaves the flow ID saved and the
-    rerun updates that flow instead of creating a second one.
+    still leaves whatever was created recorded.
     """
     flow_src = json.loads((RETELL_DIR / "conversation_flow.json").read_text())
     agent_src = json.loads((RETELL_DIR / "agent_config.json").read_text())
 
+    # Always a new flow: Retell's update-conversation-flow rejects flows that
+    # use shared tools ("Shared tool id is not supported yet"), while create
+    # accepts them. The agent below is updated in place to point at it.
     flow_body = build_flow(flow_src, host, business_name, business_type)
-    if state.get("conversation_flow_id"):
-        flow_id = state["conversation_flow_id"]
-        _check(client.patch(f"/update-conversation-flow/{flow_id}", json=flow_body),
-               "update-conversation-flow")
-        print(f"Updated conversation flow {flow_id}")
-    else:
-        flow_id = _check(client.post("/create-conversation-flow", json=flow_body),
-                         "create-conversation-flow")["conversation_flow_id"]
-        print(f"Created conversation flow {flow_id}")
+    flow_id = _check(client.post("/create-conversation-flow", json=flow_body),
+                     "create-conversation-flow")["conversation_flow_id"]
+    print(f"Created conversation flow {flow_id}")
     state["conversation_flow_id"] = flow_id
 
     agent_body = build_agent(agent_src, host, flow_id, business_name)

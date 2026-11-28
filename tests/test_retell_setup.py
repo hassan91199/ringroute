@@ -61,13 +61,14 @@ def test_first_run_creates_flow_then_agent_and_binds_number():
                      "phone_number": "+14155550123"}
 
 
-def test_rerun_updates_existing_ids_instead_of_creating():
+def test_rerun_creates_new_flow_and_repoints_existing_agent():
     fake = FakeRetell()
-    _run(fake, {"conversation_flow_id": "cf_1", "agent_id": "ag_1"})
+    _run(fake, {"conversation_flow_id": "cf_old", "agent_id": "ag_1"})
     assert [(m, p) for m, p, _ in fake.requests] == [
-        ("PATCH", "/update-conversation-flow/cf_1"),
+        ("POST", "/create-conversation-flow"),
         ("PATCH", "/update-agent/ag_1"),
     ]
+    assert fake.requests[1][2]["response_engine"]["conversation_flow_id"] == "cf_1"
 
 
 def test_agent_failure_keeps_created_flow_id_in_state():

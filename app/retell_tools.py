@@ -59,6 +59,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -94,6 +95,13 @@ def _api_key() -> str | None:
 
 async def _verify_and_parse(request: Request) -> tuple[str | None, dict]:
     """Verify ``X-Retell-Signature`` and pull ``(call_id, args)`` out of a
+    Retell custom-function tool-call request. See ``_verify_and_parse_call``."""
+    call_obj, args = await _verify_and_parse_call(request)
+    return call_obj.get("call_id"), args
+
+
+async def _verify_and_parse_call(request: Request) -> tuple[dict, dict]:
+    """Verify ``X-Retell-Signature`` and pull ``(call_obj, args)`` out of a
     Retell custom-function tool-call request.
 
     Raises ``HTTPException`` (401/400) on a bad signature or malformed body,
@@ -114,7 +122,7 @@ async def _verify_and_parse(request: Request) -> tuple[str | None, dict]:
 
     call_obj = payload.get("call") or {}
     args = payload.get("args") or {}
-    return call_obj.get("call_id"), args
+    return call_obj, args
 
 
 @router.post("/check-availability")
@@ -193,6 +201,22 @@ async def check_availability(request: Request, db: Session = Depends(get_db)) ->
     return response
 
 
+def _usable_phone(value) -> str | None:
+    """Return ``value`` if it looks like an actual phone number, else None.
+
+    The agent sometimes passes the caller's words ("the one I'm calling you
+    from") instead of digits; those must not be stored as ``Lead.phone``.
+    """
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if sum(ch.isdigit() for ch in value) < 7:
+        return None
+    if re.fullmatch(r"\+?[\d\s().-]+", value) is None:
+        return None
+    return value
+
+
 @router.post("/upsert-lead")
 async def upsert_lead(request: Request, db: Session = Depends(get_db)) -> dict:
     """Create or update the ``Lead`` row tied to the in-progress call.
@@ -202,7 +226,8 @@ async def upsert_lead(request: Request, db: Session = Depends(get_db)) -> dict:
     were actually provided. Local DB only — no HubSpot/CRM sync here
     (that's RR-7).
     """
-    call_id, args = await _verify_and_parse(request)
+    call_obj, args = await _verify_and_parse_call(request)
+    call_id = call_obj.get("call_id")
     if not call_id:
         raise HTTPException(status_code=422, detail="missing call.call_id in tool-call request")
 
@@ -215,8 +240,14 @@ async def upsert_lead(request: Request, db: Session = Depends(get_db)) -> dict:
 
     if args.get("name") is not None:
         lead.name = args["name"]
-    if args.get("phone") is not None:
-        lead.phone = args["phone"]
+    phone = _usable_phone(args.get("phone"))
+    if phone is None and not _usable_phone(lead.phone):
+        # The caller said "use the number I'm calling from" (or gave no
+        # digits at all): fall back to the caller ID Retell reports for an
+        # inbound phone call, so the follow-up SMS has somewhere to go.
+        phone = _usable_phone(call_obj.get("from_number"))
+    if phone is not None:
+        lead.phone = phone
     if args.get("email") is not None:
         lead.email = args["email"]
     if args.get("urgency") is not None:

@@ -28,9 +28,13 @@ memory):
   out as "the primary unique identifier to avoid duplicate contacts" and is
   preferred as ``idProperty`` whenever the lead gave one; phone is used as a
   fallback ``idProperty`` when there's no email, since it's the only other
-  identifying field this schema captures. HubSpot's docs don't confirm phone
-  is unique-indexed by default the way email is — accepted as a documented
-  limitation of this fallback rather than silently assumed to work the same.
+  identifying field this schema captures. Phone can't be an ``idProperty``
+  though: a live test returned 400 "Unable to perform update/upsert by
+  non-unique 0-1 property phone". So the phone fallback is search-then-write
+  instead: ``POST /crm/v3/objects/contacts/search`` for an exact phone match,
+  then ``PATCH`` that contact or ``POST`` a new one. HubSpot's search index
+  lags writes by a few seconds, so two syncs for the same phone within that
+  window can still create two contacts; acceptable for this demo.
   The docs also note upserts keyed on ``email`` fully replace (not merge)
   the ``properties`` payload ("partial upserts are not supported when using
   email as the idProperty"), which is fine here since every sync always
@@ -105,6 +109,21 @@ class HubSpotClient:
             raise HubSpotError(f"HubSpot {path} failed: {response.status_code} {response.text}")
         return response.json()
 
+    def _request(self, method: str, path: str, body: dict) -> dict:
+        response = self._http.request(method, path, json=body, headers=self._headers())
+        if response.status_code >= 300:
+            raise HubSpotError(f"HubSpot {path} failed: {response.status_code} {response.text}")
+        return response.json()
+
+    def _find_contact_by_phone(self, phone: str) -> str | None:
+        body = {
+            "filterGroups": [{"filters": [{"propertyName": "phone", "operator": "EQ", "value": phone}]}],
+            "properties": ["phone"],
+            "limit": 1,
+        }
+        results = self._post("/crm/v3/objects/contacts/search", body).get("results", [])
+        return results[0]["id"] if results else None
+
     def upsert_contact(
         self,
         *,
@@ -114,14 +133,13 @@ class HubSpotClient:
     ) -> str:
         """Create-or-update one contact, keyed on email (preferred) or phone.
 
+        Email uses HubSpot's batch upsert. Phone has no unique index in
+        HubSpot, so it's an exact-match search followed by update or create.
+
         Returns the HubSpot contact id. Raises ``HubSpotError`` if neither
         ``email`` nor ``phone`` is given — there's no identifier to upsert on.
         """
-        if email:
-            id_property, id_value = "email", email
-        elif phone:
-            id_property, id_value = "phone", phone
-        else:
+        if not email and not phone:
             raise HubSpotError("cannot upsert a HubSpot contact with neither email nor phone")
 
         properties: dict[str, str] = {}
@@ -139,15 +157,16 @@ class HubSpotClient:
             if last:
                 properties["lastname"] = last
 
-        body = {
-            "inputs": [
-                {
-                    "id": id_value,
-                    "idProperty": id_property,
-                    "properties": properties,
-                }
-            ]
-        }
+        if not email:
+            # Phone isn't a unique property in HubSpot, so it can't key a
+            # batch upsert (see module docstring): search, then update or create.
+            existing_id = self._find_contact_by_phone(phone)
+            if existing_id:
+                self._request("PATCH", f"/crm/v3/objects/contacts/{existing_id}", {"properties": properties})
+                return existing_id
+            return self._post("/crm/v3/objects/contacts", {"properties": properties})["id"]
+
+        body = {"inputs": [{"id": email, "idProperty": "email", "properties": properties}]}
         data = self._post("/crm/v3/objects/contacts/batch/upsert", body)
         return data["results"][0]["id"]
 

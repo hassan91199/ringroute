@@ -7,7 +7,7 @@ the Deployment policy in the README).
 ## 1. Bring it up
 
 ```bash
-docker compose up -d postgres redis
+docker compose up -d postgres
 .venv/bin/alembic upgrade head
 .venv/bin/python -m scripts.reset_demo_db          # wipe old test calls, reseed the 4 demo rows
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000

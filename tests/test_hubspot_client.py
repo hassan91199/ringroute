@@ -39,14 +39,14 @@ def test_phone_only_creates_contact_when_search_finds_none():
         ("POST", "/crm/v3/objects/contacts/search"): httpx.Response(200, json={"results": []}),
         ("POST", "/crm/v3/objects/contacts"): httpx.Response(201, json={"id": "c2"}),
     })
-    assert _client(handler).upsert_contact(email=None, phone="+923001234567", name="John Carter") == "c2"
+    assert _client(handler).upsert_contact(email=None, phone="+15550100123", name="John Carter") == "c2"
     assert [(m, p) for m, p, _ in seen] == [
         ("POST", "/crm/v3/objects/contacts/search"),
         ("POST", "/crm/v3/objects/contacts"),
     ]
     assert seen[0][2]["filterGroups"][0]["filters"][0] == {
-        "propertyName": "phone", "operator": "EQ", "value": "+923001234567"}
-    assert seen[1][2] == {"properties": {"phone": "+923001234567", "firstname": "John", "lastname": "Carter"}}
+        "propertyName": "phone", "operator": "EQ", "value": "+15550100123"}
+    assert seen[1][2] == {"properties": {"phone": "+15550100123", "firstname": "John", "lastname": "Carter"}}
 
 
 def test_phone_only_updates_existing_contact_instead_of_duplicating():
@@ -54,5 +54,5 @@ def test_phone_only_updates_existing_contact_instead_of_duplicating():
         ("POST", "/crm/v3/objects/contacts/search"): httpx.Response(200, json={"results": [{"id": "c3"}]}),
         ("PATCH", "/crm/v3/objects/contacts/c3"): httpx.Response(200, json={"id": "c3"}),
     })
-    assert _client(handler).upsert_contact(email=None, phone="+923001234567", name="John") == "c3"
+    assert _client(handler).upsert_contact(email=None, phone="+15550100123", name="John") == "c3"
     assert [(m, p) for m, p, _ in seen][1] == ("PATCH", "/crm/v3/objects/contacts/c3")
